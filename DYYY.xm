@@ -23,6 +23,7 @@
 #import "AwemeHeaders.h"
 #import "CityManager.h"
 #import "DYYYBottomAlertView.h"
+#import "DYYYConfirmCloseView.h"
 #import "DYYYManager.h"
 
 #import "AWMSafeDispatchTimer.h"
@@ -1957,6 +1958,81 @@ static NSInteger DYYYReadDouyinPlayState(void) {
         return 2;
     }
     return 0;
+}
+
+// ============================================================
+// 【后台播放定时关闭】后台播放中累计到设定时长 → 复用手动定时的确认弹窗退出抖音。
+// 规则（老板 2026-12-02 确认）：
+//   ① 触发：抖音进后台（锁屏/切 App 都算，统一 DidEnterBackground），且此刻仍在播放
+//      （用 DYYYReadDouyinPlayState()==1 判定——不看"听视频"标志，直接切后台但照样在播的
+//       普通视频也能命中）。
+//   ② 计时：从进后台那一刻起累计，时长取设置页自定义分钟数（key DYYYAutoCloseMinutes）。
+//   ③ 清零：回前台（DidBecomeActive）立即撤销计时；下次进后台从头计，不累计、不续接。
+//   ④ 到期：复用 DYYYConfirmCloseView（和手动定时同一个弹窗，带 N 秒倒计时可取消），
+//      倒计时结束走它自己的 exit(0)。
+// 事件驱动：只有 2 个通知观察者 + 1 个到期单次 timer，无轮询、无写盘。
+// 鲁棒性：重复进后台/前台幂等；时长非法值兜底 120 分钟；开关关闭时不启动。
+// ============================================================
+static NSTimer *dyyyAutoCloseTimer = nil;
+static BOOL dyyyAutoCloseRunning = NO;
+
+static void DYYYCancelAutoCloseTimer(void) {
+    if (dyyyAutoCloseTimer) {
+        [dyyyAutoCloseTimer invalidate];
+        dyyyAutoCloseTimer = nil;
+    }
+    dyyyAutoCloseRunning = NO;
+}
+
+static void DYYYAutoCloseFire(void) {
+    [dyyyAutoCloseTimer invalidate];
+    dyyyAutoCloseTimer = nil;
+    dyyyAutoCloseRunning = NO;
+    // 到期再确认一次：仍关闭开关 / 仍在前台 / 已暂停 → 本次不退出（期间状态可能已变）
+    if (!DYYYGetBool(@"DYYYAutoCloseEnabled")) return;
+    if (DYYYAppStateRaw() != 2) return;
+    if (DYYYReadDouyinPlayState() != 1) return;
+    DYYYConfirmCloseView *confirmView = [[DYYYConfirmCloseView alloc]
+        initWithTitle:@"后台播放定时关闭"
+              message:@"后台播放已达到设定时长，是否关闭抖音？"];
+    [confirmView show];
+}
+
+static void DYYYOnEnterBackgroundForAutoClose(void) {
+    if (!DYYYGetBool(@"DYYYAutoCloseEnabled")) return;
+    if (dyyyAutoCloseRunning) return;                // 已在计时，幂等
+    if (DYYYAppStateRaw() != 2) return;
+    if (DYYYReadDouyinPlayState() != 1) return;      // 没在播不计时
+
+    NSInteger minutes = DYYYGetInteger(@"DYYYAutoCloseMinutes");
+    if (minutes <= 0) minutes = 120;                 // 非法值兜底
+    dyyyAutoCloseRunning = YES;
+    // 用 timerWithTimeInterval + CommonModes（和现有定时关闭一致），后台 runloop 切 mode 也能触发
+    dyyyAutoCloseTimer = [NSTimer timerWithTimeInterval:(minutes * 60.0)
+                                              repeats:NO
+                                                block:^(NSTimer *timer) {
+        DYYYAutoCloseFire();
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:dyyyAutoCloseTimer forMode:NSRunLoopCommonModes];
+}
+
+static void DYYYInstallAutoCloseObservers(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *note) {
+            DYYYOnEnterBackgroundForAutoClose();
+        }];
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *note) {
+            DYYYCancelAutoCloseTimer();              // 回前台清零
+        }];
+    });
 }
 
 // 只在 rate 的"符号"不对时才改字典（系统只看符号），改动最小、不抖动
@@ -17256,8 +17332,10 @@ static void DYYYClampPoolCapacities(void) {
         @"DYYYKeepNowPlayingInBackground" : @YES,
         @"DYYYDiagLog" : @YES,
         @"DYYYLimitImageCache" : @YES,
-        @"DYYYDisableWebView" : @YES
+        @"DYYYDisableWebView" : @YES,
+        @"DYYYAutoCloseMinutes" : @120           // 后台播放定时关闭默认 120 分钟
     }];
+    DYYYInstallAutoCloseObservers();
     // 老版本遗留开关值清掉（该功能已移除，留着只会在设置页/调试时造成困惑）
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"DYYYDisableFeedNowPlayingInfo"];
     // 【v101】四级属地整段已删除。原因：抖音下发的作品数据里没有区县字段

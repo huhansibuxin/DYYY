@@ -1058,6 +1058,22 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
               @"imageName" : @"ic_play_outlined_12"
           },
           @{
+              @"identifier" : @"DYYYAutoCloseEnabled",
+              @"title" : @"后台播放定时关闭",
+              @"subTitle" : @"后台播放中累计到设定时长自动退出抖音；回前台清零重新计时。\n需配合下方时长设置，默认120分钟",
+              @"detail" : @"",
+              @"cellType" : @37,
+              @"imageName" : @"ic_c_alarm_outlined"
+          },
+          @{
+              @"identifier" : @"DYYYAutoCloseMinutes",
+              @"title" : @"后台定时关闭时长",
+              @"subTitle" : @"后台播放持续多久后自动关闭抖音（单位：分钟）",
+              @"detail" : @"",
+              @"cellType" : @20,
+              @"imageName" : @"ic_c_alarm_outlined"
+          },
+          @{
               @"identifier" : @"DYYYDisableCastVPNCheck",
               @"title" : @"忽略投屏 VPN 检测",
               @"subTitle" : @"开启后在连接 VPN 时也可以正常投屏",
@@ -1460,6 +1476,24 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                                                NSString *trimmedText = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                                                [DYYYSettingsHelper setUserDefaults:trimmedText forKey:@"DYYYFilterTimeLimit"];
                                                item.detail = trimmedText ?: @"";
+                                               [item refreshCell];
+                                             }
+                                              onCancel:nil];
+              };
+          } else if ([item.identifier isEqualToString:@"DYYYAutoCloseMinutes"]) {
+              NSString *savedValue = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYAutoCloseMinutes"];
+              item.detail = savedValue ?: @"120";
+              item.cellTappedBlock = ^{
+                [DYYYSettingsHelper showTextInputAlert:@"后台定时关闭时长"
+                                           defaultText:item.detail
+                                           placeholder:@"单位为分钟，默认120"
+                                             onConfirm:^(NSString *text) {
+                                               NSString *trimmedText = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                                               NSInteger minutes = [trimmedText integerValue];
+                                               if (minutes <= 0) minutes = 120;
+                                               NSString *finalValue = [NSString stringWithFormat:@"%ld", (long)minutes];
+                                               [DYYYSettingsHelper setUserDefaults:finalValue forKey:@"DYYYAutoCloseMinutes"];
+                                               item.detail = finalValue;
                                                [item refreshCell];
                                              }
                                               onCancel:nil];
