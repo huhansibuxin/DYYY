@@ -1964,23 +1964,36 @@ static NSInteger DYYYReadDouyinPlayState(void) {
 // 【后台播放定时关闭】后台播放中累计到设定时长 → 复用手动定时的确认弹窗退出抖音。
 // 规则（老板 2026-12-02 确认）：
 //   ① 触发：抖音进后台（锁屏/切 App 都算，统一 DidEnterBackground），且此刻仍在播放
-//      （用 DYYYReadDouyinPlayState()==1 判定——不看"听视频"标志，直接切后台但照样在播的
-//       普通视频也能命中）。
+//      （不看"听视频"标志，直接切后台但照样在播的普通视频也能命中）。
 //   ② 计时：从进后台那一刻起累计，时长取设置页自定义分钟数（key DYYYAutoCloseMinutes）。
 //   ③ 清零：回前台（DidBecomeActive）立即撤销计时；下次进后台从头计，不累计、不续接。
 //   ④ 到期：复用 DYYYConfirmCloseView（和手动定时同一个弹窗，带 N 秒倒计时可取消），
 //      倒计时结束走它自己的 exit(0)。
 // 事件驱动：只有 2 个通知观察者 + 1 个到期单次 timer，无轮询、无写盘。
 // 鲁棒性：重复进后台/前台幂等；时长非法值兜底 120 分钟；开关关闭时不启动。
+// 【v107】判定收紧过渡态，兼顾"不漏启动"与"不误退"：
+//   ① 状态只否"确定前台(0)"，锁屏/切 App 的 Inactive 过渡态不会被误判成回前台；
+//   ② 播放只否"确定暂停(2)"；投票 0(读不准) 时最多补判 2 次（4 秒/次），
+//      确认在播才起计时、确认暂停就放弃 —— 既补上锁屏那一瞬读不准的漏判，
+//      也不会在"真没播放"时误起计时把抖音退掉。
 // ============================================================
 static NSTimer *dyyyAutoCloseTimer = nil;
+static NSTimer *dyyyAutoCloseArmRetryTimer = nil;
 static BOOL dyyyAutoCloseRunning = NO;
+static int dyyyAutoCloseArmRetryCount = 0;
+
+static void DYYYArmAutoCloseTimer(void);
 
 static void DYYYCancelAutoCloseTimer(void) {
     if (dyyyAutoCloseTimer) {
         [dyyyAutoCloseTimer invalidate];
         dyyyAutoCloseTimer = nil;
     }
+    if (dyyyAutoCloseArmRetryTimer) {
+        [dyyyAutoCloseArmRetryTimer invalidate];
+        dyyyAutoCloseArmRetryTimer = nil;
+    }
+    dyyyAutoCloseArmRetryCount = 0;
     dyyyAutoCloseRunning = NO;
 }
 
@@ -1988,22 +2001,24 @@ static void DYYYAutoCloseFire(void) {
     [dyyyAutoCloseTimer invalidate];
     dyyyAutoCloseTimer = nil;
     dyyyAutoCloseRunning = NO;
-    // 到期再确认一次：仍关闭开关 / 仍在前台 / 已暂停 → 本次不退出（期间状态可能已变）
+    // 到期再确认一次：仍关闭开关 / 已回前台 / 已确定暂停 → 本次不退出（期间状态可能已变）
     if (!DYYYGetBool(@"DYYYAutoCloseEnabled")) return;
-    if (DYYYAppStateRaw() != 2) return;
-    if (DYYYReadDouyinPlayState() != 1) return;
+    // 【v107】只有【确定在前台(0)】才放弃——不用 !=2：锁屏/切 App 的过渡瞬间
+    //   applicationState 可能是 Inactive(1)，严格比 2 会把这种瞬间误判成"回前台"，白白丢掉本次退出。
+    if (DYYYAppStateRaw() == 0) return;
+    // 【v107】只有【确定暂停(2)】才放弃。投票 0 表示"读不准"（模块未捕获/交接中），
+    //   旧写法要求 ==1 会把读不准当成"没在播"直接吞掉本次退出 ⇒ 表现为到点不退。
+    //   这里放宽是安全的：能走到这一步，说明起计时那一刻已确认过在播放。
+    if (DYYYReadDouyinPlayState() == 2) return;
     DYYYConfirmCloseView *confirmView = [[DYYYConfirmCloseView alloc]
         initWithTitle:@"后台播放定时关闭"
               message:@"后台播放已达到设定时长，是否关闭抖音？"];
     [confirmView show];
 }
 
-static void DYYYOnEnterBackgroundForAutoClose(void) {
-    if (!DYYYGetBool(@"DYYYAutoCloseEnabled")) return;
-    if (dyyyAutoCloseRunning) return;                // 已在计时，幂等
-    if (DYYYAppStateRaw() != 2) return;
-    if (DYYYReadDouyinPlayState() != 1) return;      // 没在播不计时
-
+// 真正起计时（只在确认"后台 + 在播"之后调用）
+static void DYYYArmAutoCloseTimer(void) {
+    if (dyyyAutoCloseRunning) return;
     NSInteger minutes = DYYYGetInteger(@"DYYYAutoCloseMinutes");
     if (minutes <= 0) minutes = 120;                 // 非法值兜底
     dyyyAutoCloseRunning = YES;
@@ -2014,6 +2029,43 @@ static void DYYYOnEnterBackgroundForAutoClose(void) {
         DYYYAutoCloseFire();
     }];
     [[NSRunLoop mainRunLoop] addTimer:dyyyAutoCloseTimer forMode:NSRunLoopCommonModes];
+}
+
+// 播放投票读不准时的补判（最多 2 次，间隔 4 秒）。不做轮询，只在真出现模糊态时才补。
+static void DYYYAutoCloseArmRetry(void) {
+    dyyyAutoCloseArmRetryTimer = nil;
+    if (dyyyAutoCloseRunning) return;
+    if (!DYYYGetBool(@"DYYYAutoCloseEnabled")) return;
+    if (DYYYAppStateRaw() == 0) return;              // 已回前台，放弃
+    NSInteger vote = DYYYReadDouyinPlayState();
+    if (vote == 1) {                                  // 确认在播 → 起计时
+        DYYYArmAutoCloseTimer();
+        return;
+    }
+    if (vote == 2) return;                            // 确认暂停 → 不计时
+    if (++dyyyAutoCloseArmRetryCount >= 2) return;    // 补判两次仍读不准 → 放弃
+    dyyyAutoCloseArmRetryTimer = [NSTimer timerWithTimeInterval:4.0
+                                                        repeats:NO
+                                                          block:^(NSTimer *timer) {
+        DYYYAutoCloseArmRetry();
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:dyyyAutoCloseArmRetryTimer forMode:NSRunLoopCommonModes];
+}
+
+static void DYYYOnEnterBackgroundForAutoClose(void) {
+    if (!DYYYGetBool(@"DYYYAutoCloseEnabled")) return;
+    if (dyyyAutoCloseRunning) return;                // 已在计时，幂等
+    // 【v107】只要不是"确定在前台(0)"就算进了后台 —— 锁屏 / 切 App / 过渡态全部覆盖
+    if (DYYYAppStateRaw() == 0) return;
+    NSInteger vote = DYYYReadDouyinPlayState();
+    if (vote == 1) {                                 // 确认在播 → 立即起计时
+        DYYYArmAutoCloseTimer();
+        return;
+    }
+    if (vote == 2) return;                           // 确认暂停 → 不计时（老板规则：不播放不计时）
+    // vote == 0：锁屏/切后台那一瞬模块可能还没交出状态，补判 2 次再决定，避免整轮计时漏启动
+    dyyyAutoCloseArmRetryCount = 0;
+    DYYYAutoCloseArmRetry();
 }
 
 static void DYYYInstallAutoCloseObservers(void) {
