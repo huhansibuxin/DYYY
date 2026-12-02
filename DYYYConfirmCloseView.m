@@ -131,6 +131,13 @@
     }
     [window addSubview:self];
 
+    // 【v106 关键修复】倒计时必须【立即】启动，绝不能挂在动画 completion 里。
+    // 原因：后台（锁屏/切 App）时 CoreAnimation 动画被系统挂起，completion 可能永不回调，
+    //   倒计时不启动 → 永远走不到 exit(0) → 「后台播放定时关闭」失效。
+    //   1 分钟短测容易过（刚进后台动画还在收尾），时长拉到几十分钟以上必现。
+    // startCountdownTimer 内部有 isValid 幂等保护，下面 completion 里再调一次也无副作用。
+    [self startCountdownTimer];
+
     __weak __typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.12
         animations:^{
@@ -143,7 +150,7 @@
           if (!strongSelf) {
               return;
           }
-          // 开始倒计时
+          // 兜底（正常已被上面的立即启动覆盖）
           [strongSelf startCountdownTimer];
         }];
 }
@@ -193,7 +200,14 @@
     if (self.countdownTimer && [self.countdownTimer isValid]) {
         return;
     }
-    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(updateCountdown) userInfo:nil repeats:YES];
+    // 【v106】用 timerWithTimeInterval + NSRunLoopCommonModes，而不是 scheduledTimerWithTimeInterval：
+    // 后者只挂 default mode，后台/滚动等 mode 切换时倒计时会停摆 → 到点不 exit。
+    NSTimer *timer = [NSTimer timerWithTimeInterval:1.0
+                                             target:self
+                                           selector:@selector(updateCountdown)
+                                           userInfo:nil
+                                            repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
     self.countdownTimer = timer;
 }
 
