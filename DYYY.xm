@@ -18,6 +18,7 @@
 #import <objc/runtime.h>
 #import <substrate.h>
 #include <sys/stat.h>   // stat()（v98：日志轮转判大小）
+#include <fcntl.h>      // open()/O_APPEND（v116：日志常驻句柄 + 标记文件轻量读）
 #import <syslog.h>
 
 #import "AwemeHeaders.h"
@@ -612,6 +613,23 @@ static NSString *DYYYDiagMarkerPath(void) {
     return [DYYYSpeedDiagDirectory() stringByAppendingPathComponent:@"diag.state"];
 }
 
+// 【v116】跨进程标记检查降本：0.3s 整文件 stringWithContentsOfFile → 1.0s 一次 open/read(1 字节)。
+//   原方案每 0.3s 在主线程（DYYYSpeedDiag 的调用方线程）同步读整个小文件并建 NSString；
+//   现只需一个 open+read+close，且节流到 1s。开关切换由 DYYYDiagSetEnabled 重置缓存，立即生效。
+static NSTimeInterval dyyyDiagMarkerAt = 0;
+static BOOL dyyyDiagMarkerOff = NO;
+
+static BOOL DYYYDiagMarkerIsOffNow(void) {
+    int fd = open(DYYYDiagMarkerPath().fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) {
+        return NO;   // 文件不存在 = 未关闭
+    }
+    char c = 0;
+    ssize_t n = read(fd, &c, 1);
+    close(fd);
+    return (n > 0 && c == '0');
+}
+
 extern "C" BOOL DYYYDiagOn(void) {
     if (dyyyDiagHardOff) {
         return NO;
@@ -620,18 +638,13 @@ extern "C" BOOL DYYYDiagOn(void) {
         dyyyDiagHardOff = YES;   // defaults 已关 ⇒ 顺手把硬开关也压上，后续零 defaults 读
         return NO;
     }
-    // ③ 跨进程标记：0.3s 缓存（乐观并发，读的都是同一个小文件，无需加锁）
-    static NSTimeInterval ckAt = 0;
-    static BOOL ckOff = NO;
+    // ③ 跨进程标记：1s 缓存（乐观并发，读的都是同一个小文件，无需加锁）
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (now - ckAt > 0.3) {
-        ckAt = now;
-        NSString *s = [NSString stringWithContentsOfFile:DYYYDiagMarkerPath()
-                                                encoding:NSUTF8StringEncoding
-                                                   error:nil];
-        ckOff = (s.length > 0 && [s characterAtIndex:0] == '0');
+    if (now - dyyyDiagMarkerAt > 1.0) {
+        dyyyDiagMarkerAt = now;
+        dyyyDiagMarkerOff = DYYYDiagMarkerIsOffNow();
     }
-    return !ckOff;
+    return !dyyyDiagMarkerOff;
 }
 
 extern "C" void DYYYDiagSetEnabled(BOOL on) {
@@ -643,6 +656,7 @@ extern "C" void DYYYDiagSetEnabled(BOOL on) {
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"DYYYDiagLog"];
     [[NSUserDefaults standardUserDefaults] synchronize];
     dyyyDiagHardOff = !on;
+    dyyyDiagMarkerAt = 0;   // v116：让下一次 DYYYDiagOn 立刻重读标记，不依赖 1s 缓存过期
 }
 
 // 切换开关前落一条"取证行"：这是"关闭"这个事件本身的记录（不是功能日志），所以【故意绕过门控】
@@ -684,6 +698,9 @@ static void DYYYSpeedDiagImpl(NSString *msg);
 //       结果是文件无限长大（这类坑在别的项目上踩过）。
 //   ⚠️ 轮转本身也在门控之内：关掉日志开关后连这个函数都不会被调到。
 // ============================================================================
+// 【v116】轮转阈值 2MB→8MB，旧档保留 2 份（speed_diag.2.log 最旧 / .1.log 次旧）：
+//   v114 日志 2MB 约 40 分钟滚完一份、只留一份旧档，崩溃前后的证据很容易被下一轮滚掉。
+//   代价：每 32 行一次 stat + 轮转时两次 rename，关闭日志开关后完全不执行。
 extern "C" void DYYYDiagRotateIfNeeded(NSString *path) {
     @try {
         static volatile int32_t tick = 0;
@@ -694,21 +711,111 @@ extern "C" void DYYYDiagRotateIfNeeded(NSString *path) {
         if (stat([path fileSystemRepresentation], &st) != 0) {
             return;    // 文件还不存在，没什么可轮转的
         }
-        if (st.st_size < (2 * 1024 * 1024)) {
+        if (st.st_size < (size_t)(8 * 1024 * 1024)) {
             return;
         }
-        NSString *old = [[path stringByDeletingPathExtension] stringByAppendingPathExtension:@"1.log"];
+        NSString *base = [path stringByDeletingPathExtension];
+        NSString *old1 = [base stringByAppendingPathExtension:@"1.log"];
+        NSString *old2 = [base stringByAppendingPathExtension:@"2.log"];
         NSFileManager *fm = [NSFileManager defaultManager];
-        [fm removeItemAtPath:old error:nil];
-        [fm moveItemAtPath:path toPath:old error:nil];
+        [fm removeItemAtPath:old2 error:nil];
+        [fm moveItemAtPath:old1 toPath:old2 error:nil];   // 目标不存在时才成功；没有 .1 也无妨
+        [fm removeItemAtPath:old1 error:nil];
+        [fm moveItemAtPath:path toPath:old1 error:nil];
     } @catch (__unused NSException *e) {}
 }
 
 #define DYYYSpeedDiag(...) do { if (DYYYDiagOn()) DYYYSpeedDiagImpl(__VA_ARGS__); } while (0)
+
+// 【v116】高频重复抑制：完全相同的消息 0.8s 内只落盘一次（内存小表，最多 8 条，自旋锁保护）。
+//   实测素材：同一秒 [speed-apply]/[speed-done] 连打 2 次、[npv] 暂停检测空信息 3 秒内重复 4 次、
+//   [revnext] 双引擎同时打「引擎表/新引擎」两行同内容。这些重复对排查无信息增量，纯烧写盘与磁盘。
+//   只压「文本完全一致且相距 <0.8s」，不同文本/带不同数值（rem、try 等）的消息一律不受影响。
+#define DYYY_DIAG_DEDUP_SLOTS 8
+static NSString *dyyyDiagDedupMsg[DYYY_DIAG_DEDUP_SLOTS];
+static NSTimeInterval dyyyDiagDedupAt[DYYY_DIAG_DEDUP_SLOTS];
+static volatile int dyyyDiagDedupLock = 0;
+
+static BOOL DYYYDiagShouldDropDuplicate(NSString *msg) {
+    if (msg.length == 0) {
+        return NO;
+    }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL drop = NO;
+    while (__sync_lock_test_and_set(&dyyyDiagDedupLock, 1)) {}
+    for (int i = 0; i < DYYY_DIAG_DEDUP_SLOTS; i++) {
+        NSString *m = dyyyDiagDedupMsg[i];
+        if (m && now - dyyyDiagDedupAt[i] < 0.8 && [m isEqualToString:msg]) {
+            drop = YES;
+            break;
+        }
+    }
+    if (!drop) {
+        int slot = 0;
+        for (int i = 0; i < DYYY_DIAG_DEDUP_SLOTS; i++) {
+            if (!dyyyDiagDedupMsg[i]) {
+                slot = i;
+                break;
+            }
+            if (dyyyDiagDedupAt[i] < dyyyDiagDedupAt[slot]) {
+                slot = i;
+            }
+        }
+        dyyyDiagDedupMsg[slot] = [msg copy];
+        dyyyDiagDedupAt[slot] = now;
+    }
+    __sync_lock_release(&dyyyDiagDedupLock);
+    return drop;
+}
+
+// 【v116】写盘常驻句柄：原先每行 open/seek/write/close 四次 syscall；现在常驻一个 O_APPEND fd +
+//   每行一次 stat 校验（文件被轮转/被清掉/被替换时 dev+ino 变化 → 关旧 fd 重开，句柄不会写到
+//   已删除的旧 inode 上，清日志后新文件照常生成）。出错退回原「整文件重写」兜底。
+static void DYYYDiagWriteLine(NSString *path, NSString *line) {
+    static int fd = -1;
+    static dev_t fdDev = 0;
+    static ino_t fdIno = 0;
+    const char *cpath = path.fileSystemRepresentation;
+    struct stat pst;
+    BOOL exists = (stat(cpath, &pst) == 0);
+    if (fd >= 0 && (!exists || pst.st_dev != fdDev || pst.st_ino != fdIno)) {
+        close(fd);
+        fd = -1;
+    }
+    if (fd < 0) {
+        fd = open(cpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) {
+            NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+            NSString *combined = existing ? [existing stringByAppendingString:line] : line;
+            [combined writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            return;
+        }
+        struct stat fst;
+        if (fstat(fd, &fst) == 0) {
+            fdDev = fst.st_dev;
+            fdIno = fst.st_ino;
+        }
+    }
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    const char *bytes = (const char *)data.bytes;
+    size_t len = data.length;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, bytes + off, len - off);
+        if (w <= 0) {
+            break;
+        }
+        off += (size_t)w;
+    }
+}
+
 static void DYYYSpeedDiagImpl(NSString *msg) {
     // 开关判断已由上面的 DYYYSpeedDiag 宏完成（调用点连同参数拼接一起被短路，
     // 关闭时零字符串拼接、零队列投递）。所以进到这里的调用，必然是"发起那一刻开关是开的"。
     @try {
+        if (DYYYDiagShouldDropDuplicate(msg)) {
+            return;   // v116：同文本 0.8s 内的重复直接丢，不建时间戳、不投递
+        }
         // 【v75】每行带 pid：日志若被别的进程/子进程写也能一眼看出来（v74 排查时就卡在这个歧义上）
         NSString *line = [NSString stringWithFormat:@"%@ [p%d] %@\n", [NSDate date], (int)getpid(), msg];
         static dispatch_queue_t dyyyDiagWriteQueue;
@@ -728,18 +835,8 @@ static void DYYYSpeedDiagImpl(NSString *msg) {
             }
             @try {
                 NSString *path = [DYYYSpeedDiagDirectory() stringByAppendingPathComponent:@"speed_diag.log"];
-                DYYYDiagRotateIfNeeded(path);   // 【v98】超 2MB 滚成 .1.log，防止无上界增长
-                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-                if (fh) {
-                    [fh seekToEndOfFile];
-                    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-                    [fh closeFile];
-                } else {
-                    // 文件句柄打开失败时用整文件重写兜底——必须先读旧内容拼接，否则会覆盖掉之前的诊断行
-                    NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-                    NSString *combined = existing ? [existing stringByAppendingString:line] : line;
-                    [combined writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-                }
+                DYYYDiagRotateIfNeeded(path);   // 【v98】超上限滚成 .1/.2.log，防止无上界增长
+                DYYYDiagWriteLine(path, line);  // 【v116】常驻 fd + stat 校验，替代每行 open/seek/write/close
             } @catch (__unused NSException *e) {}
         });
     } @catch (__unused NSException *e) {}
@@ -830,14 +927,54 @@ static void dyyyEngineSetSpeedThunkD(id self, SEL _cmd, double speed) {
 }
 
 // getter 只做状态记录（值变化才写），用于判断引擎真实速率何时回退。
-// 性能：getter 会被 UI/播放器高频轮询——热路径只做一次 double 比较，
-// 值没变直接返回，一个字符串都不建（旧版每次读都拼 3 个 NSString，白白烧 CPU）。
+// 性能：getter 会被 UI/播放器高频轮询——热路径只做一次 double 比较，值没变直接返回。
+// 【v116】按引擎指针分别记 last：旧版用单个全局 last，双引擎（预加载 1.0 / 在播 1.5）交替轮询时
+//   每次读都判成「变化」，日志里 [engine-state] 占了 90%（18905/21121 行）。改为每引擎一槽（8 槽，
+//   满了轮转替换）后，同批数据只剩几百行以内，且每引擎的状态回退仍能如实记录。
+#define DYYY_ENG_READ_SLOTS 8
+typedef struct {
+    uintptr_t ptr;
+    double value;
+} DYYYEngReadSlot;
+static DYYYEngReadSlot dyyyEngReadSlots[DYYY_ENG_READ_SLOTS];
+static volatile int dyyyEngReadLock = 0;
+
 static void DYYYReportEngineSpeedRead(id self, SEL _cmd, double value) {
-    static double dyyyLastEngineSpeedSeen = -999.0;
-    if (fabs(value - dyyyLastEngineSpeedSeen) <= 0.001) {
+    uintptr_t ptr = (uintptr_t)self;
+    BOOL changed = YES;
+    while (__sync_lock_test_and_set(&dyyyEngReadLock, 1)) {}
+    int hit = -1;
+    for (int i = 0; i < DYYY_ENG_READ_SLOTS; i++) {
+        if (dyyyEngReadSlots[i].ptr == ptr) {
+            hit = i;
+            break;
+        }
+    }
+    if (hit >= 0) {
+        if (fabs(value - dyyyEngReadSlots[hit].value) <= 0.001) {
+            changed = NO;
+        } else {
+            dyyyEngReadSlots[hit].value = value;
+        }
+    } else {
+        static int nextSlot = 0;
+        int slot = -1;
+        for (int i = 0; i < DYYY_ENG_READ_SLOTS; i++) {
+            if (dyyyEngReadSlots[i].ptr == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = nextSlot++ % DYYY_ENG_READ_SLOTS;
+        }
+        dyyyEngReadSlots[slot].ptr = ptr;
+        dyyyEngReadSlots[slot].value = value;
+    }
+    __sync_lock_release(&dyyyEngReadLock);
+    if (!changed) {
         return;
     }
-    dyyyLastEngineSpeedSeen = value;
     DYYYSpeedDiag([NSString stringWithFormat:@"[engine-state] <%p> %@.%@=%.3f", self, NSStringFromClass([self class]), NSStringFromSelector(_cmd), value]);
 }
 
@@ -4391,51 +4528,56 @@ static void DYYYProgInvokeOrig(Class cls, SEL sel, IMP orig, id self, id player,
     DYYYProgObserve(self, player, cur, canPlay, total);
 }
 
-// 引擎表：判「抖音自己切没切」只认「同引擎总长变了」或「其它引擎确实在播另一条片（有实际进度）」
-#define DYYY_PROG_ENG_MAX 8
+// 【v116】引擎表合并：原先 dyyyProgEngs(8 槽「谁在播」) 与 dyyyTailEngs(10 槽「尾窗状态」) 是两张表、
+//   每次进度回调各扫一遍。合并为一张（10 槽，含尾窗字段），少一份状态、少一次遍历；
+//   且非反向全屏时直接返回，不再维护表/打日志（推页判定只发生在反向全屏内）。
+//   判「抖音自己切没切」只认「同引擎总长变了」或「其它引擎确实在播另一条片（有实际进度）」。
+#define DYYY_PROG_ENG_MAX 10
 typedef struct {
     uintptr_t ptr;
     double total;
     double lastCur;
     NSTimeInterval lastSeen;
+    NSTimeInterval tailStartAt;   // 本轮进入尾窗的时间（0 = 未进尾 / 已出结论）
+    double tailStartRem;          // 进入尾窗时的剩余秒数（判断本窗口是否覆盖了 54321 出现区间）
+    BOOL handled;                 // 本轮 loop 已判定过（防重复触发）
+    BOOL remLogged;               // 本尾窗是否已记过「见54321」（原先全局一个，多引擎交错会重复打日志）
 } DYYYProgEngSlot;
 static DYYYProgEngSlot dyyyProgEngs[DYYY_PROG_ENG_MAX];
+static BOOL dyyyProgEngsDirty = NO;
 
-static void DYYYProgEngTouch(uintptr_t ptr, double total, double cur, NSTimeInterval now, id host) {
-    if (ptr == 0) {
-        return;
+// 查/分配引擎槽；只分配空槽并打「新引擎」一行（不再与「引擎表 +0x」重复打两行）
+static DYYYProgEngSlot *DYYYProgEngSlotFor(uintptr_t ptr, double total, NSTimeInterval now, id host) {
+    for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
+        if (dyyyProgEngs[i].ptr == ptr) {
+            return &dyyyProgEngs[i];
+        }
     }
     int slot = -1;
     for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
-        if (dyyyProgEngs[i].ptr == ptr) {
+        if (dyyyProgEngs[i].ptr == 0) {
             slot = i;
             break;
         }
     }
     if (slot < 0) {
-        for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
-            if (dyyyProgEngs[i].ptr == 0) {
+        slot = 0;
+        for (int i = 1; i < DYYY_PROG_ENG_MAX; i++) {
+            if (dyyyProgEngs[i].lastSeen < dyyyProgEngs[slot].lastSeen) {
                 slot = i;
-                break;
             }
         }
-        if (slot < 0) {
-            slot = 0;
-            for (int i = 1; i < DYYY_PROG_ENG_MAX; i++) {
-                if (dyyyProgEngs[i].lastSeen < dyyyProgEngs[slot].lastSeen) {
-                    slot = i;
-                }
-            }
-        }
-        dyyyProgEngs[slot].ptr = ptr;
-        dyyyProgEngs[slot].lastCur = -1;
-        dyyyProgEngs[slot].lastSeen = 0;
-        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 引擎表 +0x%lx total=%.2f 来自%@",
-                      (unsigned long)ptr, total, NSStringFromClass([host class])]);
     }
-    dyyyProgEngs[slot].total = total;
-    dyyyProgEngs[slot].lastCur = cur;
-    dyyyProgEngs[slot].lastSeen = now;
+    DYYYProgEngSlot *ne = &dyyyProgEngs[slot];
+    memset(ne, 0, sizeof(*ne));
+    ne->ptr = ptr;
+    ne->total = total;
+    ne->lastCur = -1;
+    ne->lastSeen = now;
+    dyyyProgEngsDirty = YES;
+    DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 新引擎 0x%lx total=%.2f 来自%@",
+                  (unsigned long)ptr, total, NSStringFromClass([host class])]);
+    return ne;
 }
 
 static BOOL DYYYProgEngTotalChanged(uintptr_t ptr, double baseTotal) {
@@ -4569,21 +4711,50 @@ static BOOL DYYYProgAdvancePage(NSString **detailOut) {
     return YES;
 }
 
-// === 尾部引擎表 + 54321 监测（仅主线程） ===
-#define DYYY_TAIL_ENG_MAX 10
-typedef struct {
-    uintptr_t ptr;
-    double total;
-    double lastCur;
-    NSTimeInterval lastSeen;
-    NSTimeInterval tailStartAt;   // 本轮进入尾窗的时间（0 = 未进尾 / 已出结论）
-    double tailStartRem;          // 进入尾窗时的剩余秒数（判断本窗口是否覆盖了 54321 出现区间）
-    BOOL handled;                 // 本轮 loop 已判定过（防重复触发）
-} DYYYTailEng;
-static DYYYTailEng dyyyTailEngs[DYYY_TAIL_ENG_MAX];
+// 【v116】推页失败诊断：把当前窗口里最大的 3 个滚动容器（类/尺寸/内容尺寸/偏移）记一行，
+//   仅在推页首次失败时输出。v115 日志里「设置→喜欢」列表页两次卡住都败在「未找到翻页容器」，
+//   下次复现可据这一行判断是该页容器尺寸不满足判据、还是容器类型/层级不同。
+static NSString *DYYYProgPagerCandidatesSummary(void) {
+    UIWindow *win = [DYYYUtils getActiveWindow];
+    if (!win) {
+        return @"[revnext] 候选滚动容器：无活动窗口";
+    }
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+    NSMutableArray<UIScrollView *> *found = [NSMutableArray array];
+    int guard = 0;
+    while (stack.count > 0 && guard++ < 8000) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)v;
+            if (sv.bounds.size.width > 60.0 && sv.bounds.size.height > 60.0) {
+                [found addObject:sv];
+            }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    [found sortUsingComparator:^NSComparisonResult(UIScrollView *a, UIScrollView *b) {
+        CGFloat aa = a.bounds.size.width * a.bounds.size.height;
+        CGFloat bb = b.bounds.size.width * b.bounds.size.height;
+        if (aa > bb) return NSOrderedAscending;
+        if (aa < bb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    NSMutableString *s = [NSMutableString stringWithFormat:@"[revnext] 候选滚动容器 %lu 个:", (unsigned long)found.count];
+    for (NSUInteger i = 0; i < found.count && i < 3; i++) {
+        UIScrollView *sv = found[i];
+        [s appendFormat:@" %@ b=%.0fx%.0f cs=%.0fx%.0f off=(%.0f,%.0f)",
+         NSStringFromClass([sv class]), sv.bounds.size.width, sv.bounds.size.height,
+         sv.contentSize.width, sv.contentSize.height, sv.contentOffset.x, sv.contentOffset.y];
+    }
+    return s;
+}
+
+// === 54321 监测（仅主线程） ===
+// v116：尾部状态已并入 dyyyProgEngs；dyyyRemLastSeenAt/PollAt 仍全局（54321 可见性是屏幕级事实），
+// 「是否已记过看到54321」改为每引擎槽的 remLogged。
 static NSTimeInterval dyyyRemLastSeenAt = 0;   // 54321 最近一次可见时间
 static NSTimeInterval dyyyRemLastPollAt = 0;   // 上次轮询时间（节流）
-static BOOL dyyyRemLogged = NO;                // 本尾窗是否已记过「看到54321」
 
 // 精准查 54321：只找 AWELandscapeReminder 这一个类是否可见，不做全树快照/文字收集
 static BOOL DYYYRemVisibleNow(void) {
@@ -4625,8 +4796,15 @@ static void DYYYProgStuckPush(id player, double total, NSTimeInterval loopAt, in
     }
     NSString *detail = nil;
     BOOL ok = DYYYProgAdvancePage(&detail);
-    DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 无54321卡住 → %@：%@ (try=%d)",
-                  ok ? @"推页" : @"推页失败", detail ?: @"?", attempt]);
+    if (ok) {
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 无54321卡住 → 推页：%@ (try=%d)",
+                      detail ?: @"?", attempt]);
+    } else if (attempt == 0) {
+        // v116：失败日志由「每次重试一条（5 条）」压成「首败一条 + 终败一条」，并附候选容器摘要便于定位
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 无54321卡住 → 推页失败：%@（0.5s 重试，至多 4 次）",
+                      detail ?: @"?"]);
+        DYYYSpeedDiag(DYYYProgPagerCandidatesSummary());
+    }
     if (!ok) {
         if (attempt < 4) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -4680,58 +4858,28 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
     if (!player || !isfinite(cur) || !isfinite(total) || total <= 1.0 || cur < 0.0 || cur > total + 5.0) {
         return;
     }
-    uintptr_t ptr = (uintptr_t)player;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    DYYYProgEngTouch(ptr, total, cur, now, host);
-
+    // v116：非反向全屏不维护引擎表、不查 54321（推页判定只发生在反向全屏内）；
+    //   退出反向全屏时清表一次（原版每回调 memset，现在只在状态脏时清）
     if (!(gDYYYFSReverseActive && DYYYIsLandscapeFullscreenNow())) {
-        memset(dyyyTailEngs, 0, sizeof(dyyyTailEngs));
-        dyyyRemLogged = NO;
+        if (dyyyProgEngsDirty) {
+            memset(dyyyProgEngs, 0, sizeof(dyyyProgEngs));
+            dyyyProgEngsDirty = NO;
+        }
         return;
     }
-
-    // 定位/分配尾部引擎槽
-    int slot = -1;
-    for (int i = 0; i < DYYY_TAIL_ENG_MAX; i++) {
-        if (dyyyTailEngs[i].ptr == ptr) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        for (int i = 0; i < DYYY_TAIL_ENG_MAX; i++) {
-            if (dyyyTailEngs[i].ptr == 0) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0) {
-            slot = 0;
-            for (int i = 1; i < DYYY_TAIL_ENG_MAX; i++) {
-                if (dyyyTailEngs[i].lastSeen < dyyyTailEngs[slot].lastSeen) {
-                    slot = i;
-                }
-            }
-        }
-        DYYYTailEng *ne = &dyyyTailEngs[slot];
-        memset(ne, 0, sizeof(*ne));
-        ne->ptr = ptr;
-        ne->total = total;
-        ne->lastCur = -1;
-        ne->lastSeen = now;
-        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 新引擎 0x%lx total=%.2f 来自%@",
-                      (unsigned long)ptr, total, NSStringFromClass([host class])]);
-    }
-    DYYYTailEng *e = &dyyyTailEngs[slot];
+    uintptr_t ptr = (uintptr_t)player;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    DYYYProgEngSlot *e = DYYYProgEngSlotFor(ptr, total, now, host);
     if (fabs(e->total - total) > 0.6) {
         DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 同引擎换片 0x%lx total %.2f→%.2f cur=%.2f",
                       (unsigned long)ptr, e->total, total, cur]);
         e->total = total;
         e->tailStartAt = 0;
+        e->tailStartRem = 0;
         e->handled = NO;
+        e->remLogged = NO;
         e->lastCur = -1;
         dyyyProgLastTargetOffset = -1;
-        dyyyRemLogged = NO;
     }
 
     // loop = 从片尾（lastCur 在 total 1.5s 内）掉回开头；加 lastCur>=total-1.5 排除用户手动拖回开头误判
@@ -4745,50 +4893,42 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
     if (looped && !e->handled) {
         e->handled = YES;
         BOOL sawRem = (e->tailStartAt > 0 && dyyyRemLastSeenAt >= e->tailStartAt);
-        if (sawRem) {
-            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 播完loop + 本尾窗见过54321 → 抖音自己切，不插手 0x%lx",
-                          (unsigned long)ptr]);
-        } else if (e->tailStartAt <= 0) {
-            // v112：未记录到进尾窗口不再忽略，按「无 54321 卡住」处理（仍走 0.6s 复核，抖音若自己切则不推）
-            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 播完loop + 未记录到进尾窗（无54321）→ 按卡住处理 0x%lx total=%.2f → 0.6s 后复核推页",
-                          (unsigned long)ptr, total]);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                DYYYProgStuckPush(player, total, now, 0);
-            });
-        } else {
-            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 播完loop + 本尾窗未见54321 → 判定卡住重播 0x%lx total=%.2f → 0.6s 后复核推页",
+        if (!sawRem) {
+            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 播完loop + 未见54321 → 判定卡住重播 0x%lx total=%.2f → 0.6s 后复核推页",
                           (unsigned long)ptr, total]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 DYYYProgStuckPush(player, total, now, 0);
             });
         }
+        // 见过 54321：抖音自己切，静默不插手（v116：结论已由「看到54321」行给出，不再重复打一行）
         e->tailStartAt = 0;
     }
 
     // v113 重新武装：离开片尾区域（如手动滑回上一条 / 推页后回头重播）→ 复位本轮结论，下次进尾重新判定
+    // v116：静默复位（正常每条视频系统自切后都会走到这里，日志无信息量）
     if (remain > 8.0 && e->handled) {
         e->handled = NO;
         e->tailStartAt = 0;
         e->tailStartRem = 0;
-        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 离开尾区重新武装 0x%lx remain=%.1f", (unsigned long)ptr, remain]);
+        e->remLogged = NO;
     }
 
     if (remain <= 6.0 && remain >= -0.5 && !e->handled) {
         if (e->tailStartAt <= 0) {
             e->tailStartAt = now;
             e->tailStartRem = remain;
-            dyyyRemLogged = NO;
-            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾6s 0x%lx cur=%.2f/%.2f canPlay=%.2f",
-                          (unsigned long)ptr, cur, total, canPlay]);
+            e->remLogged = NO;
+            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾6s 0x%lx cur=%.2f/%.2f canPlay=%.2f rem=%.2f",
+                          (unsigned long)ptr, cur, total, canPlay, remain]);
         }
-        if (now - dyyyRemLastPollAt >= 0.35) {
+        // v116：本尾窗已见 54321 后停止 0.35s 全树轮询（见到一次已足够判定「抖音会自切」）
+        if (dyyyRemLastSeenAt < e->tailStartAt && now - dyyyRemLastPollAt >= 0.35) {
             dyyyRemLastPollAt = now;
             if (DYYYRemVisibleNow()) {
                 dyyyRemLastSeenAt = now;
-                if (!dyyyRemLogged) {
-                    dyyyRemLogged = YES;
+                if (!e->remLogged) {
+                    e->remLogged = YES;
                     DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 看到54321（AWELandscapeReminder 可见）rem=%.2f 0x%lx",
                                   remain, (unsigned long)ptr]);
                 }
@@ -4871,6 +5011,7 @@ static void DYYYAPInstallReverseNextProgressHooks(void) {
     free(all);
     void (^install)(void) = ^{
         int hooked = 0;
+        NSMutableString *names = [NSMutableString string];
         for (NSValue *v in targets) {
             if (hooked >= DYYY_PROG_MAX_HOOKED) {
                 break;
@@ -4883,10 +5024,15 @@ static void DYYYAPInstallReverseNextProgressHooks(void) {
             MSHookMessageEx(cls, sel, newImp, &oldImp);
             if (oldImp) {
                 hooked++;
-                DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进度钩已挂 %s", class_getName(cls)]);
+                if (names.length > 0) {
+                    [names appendString:@","];
+                }
+                [names appendFormat:@"%s", class_getName(cls)];
             }
         }
-        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进度钩安装完成 共 %d 个类（候选=%lu）", hooked, (unsigned long)targets.count]);
+        // v116：77 行「进度钩已挂 xxx」合并为一行（类名逗号分隔），启动噪音 77 行 → 1 行
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进度钩安装完成 共 %d 个类（候选=%lu）：%@",
+                      hooked, (unsigned long)targets.count, names]);
     };
     if ([NSThread isMainThread]) {
         install();
