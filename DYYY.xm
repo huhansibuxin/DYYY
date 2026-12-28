@@ -4678,7 +4678,8 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
         dyyyRemLogged = NO;
     }
 
-    BOOL looped = (e->lastCur > 3.0 && cur < 1.5);
+    // loop = 从片尾（lastCur 在 total 1.5s 内）掉回开头；加 lastCur>=total-1.5 排除用户手动拖回开头误判
+    BOOL looped = (e->lastCur >= total - 1.5 && e->lastCur > 3.0 && cur < 1.5);
     e->lastSeen = now;
     e->lastCur = cur;
     double remain = total - cur;
