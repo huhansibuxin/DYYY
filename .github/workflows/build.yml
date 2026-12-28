@@ -1,26 +1,8 @@
 name: build dylib
 
+# 夜间 macOS runner 排队极慢（曾多次排队后被取消），默认构建改由 build-linux.yml（ubuntu-latest，约 1–2 分钟）承担。
+# 本 workflow 保留为 macOS 手动兜底：需要时在 Actions 页面手动 Run workflow 触发。
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/**'
-      - '*.h'
-      - '*.m'
-      - '*.mm'
-      - '*.x'
-      - '*.xm'
-      - '*.c'
-      - '*.cc'
-      - '*.cpp'
-      - '*.s'
-      - '*.S'
-      - 'DYYY.plist'
-      - 'control'
-      - 'Makefile'
-      - 'Resources/**'
-      - 'layout/**'
   workflow_dispatch:
 
 permissions:
