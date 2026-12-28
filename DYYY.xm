@@ -4372,14 +4372,14 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
 
 static void DYYYProgInvokeOrig(Class cls, SEL sel, IMP orig, id self, id player, double cur, double canPlay, double total) {
     for (int i = 0; i < dyyyProgActiveTop; i++) {
-        if (dyyyProgActiveStack[i] == (const void *)cls) {
+        if (dyyyProgActiveStack[i] == (__bridge const void *)cls) {
             __sync_fetch_and_add(&dyyyProgRecursionGuards, 1);
             return;
         }
     }
     BOOL pushed = NO;
     if (dyyyProgActiveTop < DYYY_PROG_ACTIVE_MAX) {
-        dyyyProgActiveStack[dyyyProgActiveTop++] = (const void *)cls;
+        dyyyProgActiveStack[dyyyProgActiveTop++] = (__bridge const void *)cls;
         pushed = YES;
     }
     if (orig) {
