@@ -1,0 +1,56 @@
+name: build dylib linux
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-linux.yml'
+      - '*.h'
+      - '*.m'
+      - '*.mm'
+      - '*.x'
+      - '*.xm'
+      - '*.c'
+      - '*.cc'
+      - '*.cpp'
+      - 'DYYY.plist'
+      - 'control'
+      - 'Makefile'
+      - 'Resources/**'
+      - 'layout/**'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Prepare Theos (Linux toolchain)
+        uses: Randomblock1/theos-action@v1
+
+      - name: Build dylib (rootless, for TrollFools injection)
+        run: |
+          make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 -j$(nproc)
+          mkdir -p packages
+          DEB_ABS="$PWD/$(ls -t packages/*.deb | head -1)"
+          rm -rf /tmp/dyyy_ext && mkdir -p /tmp/dyyy_ext
+          ( cd /tmp/dyyy_ext && ar -x "$DEB_ABS" && tar -xf data.tar.* )
+          DYLIB=$(find /tmp/dyyy_ext -type f -name 'DYYY.dylib' | head -1)
+          cp "$DYLIB" packages/DYYY.dylib
+          file packages/DYYY.dylib
+          echo "Built: $(ls -la packages/DYYY.dylib)"
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: DYYY-dylib-linux
+          path: packages/DYYY.dylib
