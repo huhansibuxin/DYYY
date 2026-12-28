@@ -4456,6 +4456,11 @@ static BOOL DYYYProgEngSwitched(uintptr_t basePtr, double baseTotal, NSTimeInter
 
 static CGFloat dyyyProgLastTargetOffset = -1;
 
+// v113：推页复核专用（不被「同引擎换片」清掉；修 v112 日志里「页已翻=0 目标=-1」的误判，杜绝补推跳两条）
+static CGFloat dyyyPushCheckFrom = -1;
+static CGFloat dyyyPushCheckOffset = -1;
+static CGFloat dyyyPushCheckStep = 0;
+
 // 找全屏分页容器（横屏 feed 的 collectionView）
 static UIScrollView *DYYYProgFindPager(CGFloat *stepOut) {
     UIWindow *win = [DYYYUtils getActiveWindow];
@@ -4526,6 +4531,9 @@ static BOOL DYYYProgAdvancePage(NSString **detailOut) {
         return NO;
     }
     dyyyProgLastTargetOffset = target;
+    dyyyPushCheckFrom = cur;
+    dyyyPushCheckOffset = target;
+    dyyyPushCheckStep = step;
     if (vertical) {
         [sv setContentOffset:CGPointMake(off.x, target) animated:YES];
     } else {
@@ -4620,9 +4628,13 @@ static void DYYYProgStuckPush(id player, double total, NSTimeInterval loopAt, in
             CGSize b = sv.bounds.size, cs = sv.contentSize;
             curOff = (cs.height > b.height * 1.5) ? sv.contentOffset.y : sv.contentOffset.x;
         }
-        BOOL moved = (sv != nil && dyyyProgLastTargetOffset >= 0 && fabs(curOff - dyyyProgLastTargetOffset) <= step * 0.6);
-        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 推页 1.2s 复核 换条=%d 页已翻=%d 容器=%@ offset=%.0f 目标=%.0f",
-                      (int)sw, (int)moved, sv ? NSStringFromClass([sv class]) : @"无", curOff, dyyyProgLastTargetOffset]);
+        // v113：复核只用推页时记下的独立变量（dyyyProgLastTargetOffset 会被同引擎换片清 -1）
+        CGFloat chkStep = (dyyyPushCheckStep > 0 ? dyyyPushCheckStep : step);
+        BOOL movedTarget = (sv != nil && dyyyPushCheckOffset >= 0 && fabs(curOff - dyyyPushCheckOffset) <= chkStep * 0.6);
+        BOOL movedPast = (sv != nil && dyyyPushCheckFrom >= 0 && curOff > dyyyPushCheckFrom + chkStep * 0.4);
+        BOOL moved = (movedTarget || movedPast);
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 推页 1.2s 复核 换条=%d 页已翻=%d 容器=%@ offset=%.0f 目标=%.0f 起点=%.0f",
+                      (int)sw, (int)moved, sv ? NSStringFromClass([sv class]) : @"无", curOff, dyyyPushCheckOffset, dyyyPushCheckFrom]);
         if (!sw && !moved && attempt < 1) {
             DYYYSpeedDiag(@"[revnext] 页未翻也未换条 → 补推一次");
             DYYYProgStuckPush(player, total, loopAt, attempt + 1);
@@ -4699,6 +4711,8 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
     }
 
     // loop = 从片尾（lastCur 在 total 1.5s 内）掉回开头；加 lastCur>=total-1.5 排除用户手动拖回开头误判
+    double dyyyPrevCur = e->lastCur;
+    NSTimeInterval dyyyPrevSeen = e->lastSeen;
     BOOL looped = (e->lastCur >= total - 1.5 && e->lastCur > 3.0 && cur < 1.5);
     e->lastSeen = now;
     e->lastCur = cur;
@@ -4729,6 +4743,12 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
         e->tailStartAt = 0;
     }
 
+    // v113 重新武装：离开片尾区域（如手动滑回上一条 / 推页后回头重播）→ 复位本轮结论，下次进尾重新判定
+    if (remain > 8.0 && e->handled) {
+        e->handled = NO;
+        e->tailStartAt = 0;
+    }
+
     if (remain <= 6.0 && remain >= -0.5 && !e->handled) {
         if (e->tailStartAt <= 0) {
             e->tailStartAt = now;
@@ -4746,6 +4766,21 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
                                   remain, (unsigned long)ptr]);
                 }
             }
+        }
+        // v113 提前判定：正常 54321 在 rem 4.3~5.2s 出现（进尾后 0.8~1.7s 内）；进尾满 3.0s 从未见过且进度正常前进
+        //   → 必然不出现，直接提前切，不等播完重播（省掉约 3 秒片尾 + 0.6s 确认）
+        if (e->tailStartAt > 0 && now - e->tailStartAt >= 3.0 &&
+            remain <= 3.0 && remain > 0.3 &&
+            dyyyRemLastSeenAt < e->tailStartAt &&
+            dyyyPrevCur > 0.0 && cur > dyyyPrevCur + 0.05 && now - dyyyPrevSeen < 1.5) {
+            e->handled = YES;
+            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾3s未见54321（rem=%.2f 进度在前进）→ 提前判定无倒计时，0.3s 后复核推页 0x%lx",
+                          remain, (unsigned long)ptr]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                DYYYProgStuckPush(player, total, now, 0);
+            });
+            e->tailStartAt = 0;
         }
     }
 }
