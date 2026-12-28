@@ -3114,7 +3114,15 @@ static void DYYYApplySDRDynamicRangeToImageView(UIImageView *imageView) {
     }
 
     if (@available(iOS 17.0, *)) {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 170000
         imageView.preferredImageDynamicRange = UIImageDynamicRangeStandard;
+#else
+        // Linux CI 用 theos/sdks 16.5 头文件，这里走运行时调用（UIImageDynamicRangeStandard = 1）
+        SEL sel = NSSelectorFromString(@"setPreferredImageDynamicRange:");
+        if ([imageView respondsToSelector:sel]) {
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(imageView, sel, (NSInteger)1);
+        }
+#endif
     }
 }
 

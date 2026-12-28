@@ -37,13 +37,6 @@ jobs:
       - name: Prepare Theos (Linux toolchain)
         uses: Randomblock1/theos-action@v1
 
-      - name: Add iOS 18.5 SDK (theos/sdks only ships up to 16.5)
-        run: |
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/xybp888/iOS-SDKs /tmp/sdks-src
-          cd /tmp/sdks-src && git sparse-checkout set iPhoneOS18.5.sdk
-          mkdir -p "$THEOS/sdks"
-          cp -R /tmp/sdks-src/iPhoneOS18.5.sdk "$THEOS/sdks/"
-
       - name: Build dylib (rootless, for TrollFools injection)
         run: |
           make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 -j$(nproc)
