@@ -4364,16 +4364,17 @@ static IMP DYYYProgOrigFor(Class cls) {
     return NULL;
 }
 
-// 引擎表：判「抖音自己切没切」只认「有没有新引擎在播另一条片（总长不同）」或「同引擎总长变了」
+// 引擎表：判「抖音自己切没切」只认「同引擎总长变了」或「其它引擎确实在播另一条片（有实际进度）」
 #define DYYY_PROG_ENG_MAX 8
 typedef struct {
     uintptr_t ptr;
     double total;
+    double lastCur;
     NSTimeInterval lastSeen;
 } DYYYProgEngSlot;
 static DYYYProgEngSlot dyyyProgEngs[DYYY_PROG_ENG_MAX];
 
-static void DYYYProgEngTouch(uintptr_t ptr, double total, NSTimeInterval now, id host) {
+static void DYYYProgEngTouch(uintptr_t ptr, double total, double cur, NSTimeInterval now, id host) {
     if (ptr == 0) {
         return;
     }
@@ -4400,15 +4401,33 @@ static void DYYYProgEngTouch(uintptr_t ptr, double total, NSTimeInterval now, id
             }
         }
         dyyyProgEngs[slot].ptr = ptr;
+        dyyyProgEngs[slot].lastCur = -1;
         dyyyProgEngs[slot].lastSeen = 0;
         DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 引擎表 +0x%lx total=%.2f 来自%@",
                       (unsigned long)ptr, total, NSStringFromClass([host class])]);
     }
     dyyyProgEngs[slot].total = total;
+    dyyyProgEngs[slot].lastCur = cur;
     dyyyProgEngs[slot].lastSeen = now;
 }
 
-static BOOL DYYYProgNewEngineSince(uintptr_t basePtr, double baseTotal, NSTimeInterval since) {
+static BOOL DYYYProgEngTotalChanged(uintptr_t ptr, double baseTotal) {
+    for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
+        if (dyyyProgEngs[i].ptr == ptr) {
+            return fabs(dyyyProgEngs[i].total - baseTotal) > 0.6;
+        }
+    }
+    return NO;
+}
+
+// v112 复核判据：抖音是否已自己切下一条。
+//  ① 当前引擎 ptr 的总长变了（同引擎换片）= 已切；
+//  ② 其它引擎在 loop 之后有新报数且确实在播另一条（lastCur 已离开起点并明显早于片尾）= 已切；
+//  预加载引擎换片时 lastCur 贴近 0（日志实证 cur=0.18），不算已切，避免把卡住误判成「抖音已切」而漏推。
+static BOOL DYYYProgEngSwitched(uintptr_t basePtr, double baseTotal, NSTimeInterval since) {
+    if (DYYYProgEngTotalChanged(basePtr, baseTotal)) {
+        return YES;
+    }
     for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
         DYYYProgEngSlot e = dyyyProgEngs[i];
         if (e.ptr == 0 || e.ptr == basePtr) {
@@ -4420,15 +4439,8 @@ static BOOL DYYYProgNewEngineSince(uintptr_t basePtr, double baseTotal, NSTimeIn
         if (fabs(e.total - baseTotal) <= 0.6) {
             continue;
         }
-        return YES;
-    }
-    return NO;
-}
-
-static BOOL DYYYProgEngTotalChanged(uintptr_t ptr, double baseTotal) {
-    for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
-        if (dyyyProgEngs[i].ptr == ptr) {
-            return fabs(dyyyProgEngs[i].total - baseTotal) > 0.6;
+        if (e.lastCur >= 0.5 && e.lastCur < e.total - 1.0) {
+            return YES;
         }
     }
     return NO;
@@ -4567,7 +4579,7 @@ static void DYYYProgStuckPush(id player, double total, NSTimeInterval loopAt, in
         return;
     }
     uintptr_t ptr = (uintptr_t)player;
-    if (DYYYProgNewEngineSince(ptr, total, loopAt) || DYYYProgEngTotalChanged(ptr, total)) {
+    if (DYYYProgEngSwitched(ptr, total, loopAt)) {
         DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 复核：抖音已自己切下一条 → 不推页 (try=%d)", attempt]);
         return;
     }
@@ -4592,7 +4604,7 @@ static void DYYYProgStuckPush(id player, double total, NSTimeInterval loopAt, in
         if (!(gDYYYFSReverseActive && DYYYIsLandscapeFullscreenNow())) {
             return;
         }
-        BOOL sw = DYYYProgNewEngineSince(ptr, total, loopAt) || DYYYProgEngTotalChanged(ptr, total);
+        BOOL sw = DYYYProgEngSwitched(ptr, total, loopAt);
         CGFloat step = 0;
         UIScrollView *sv = DYYYProgFindPager(&step);
         CGFloat curOff = -1;
@@ -4626,7 +4638,7 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
     }
     uintptr_t ptr = (uintptr_t)player;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    DYYYProgEngTouch(ptr, total, now, host);
+    DYYYProgEngTouch(ptr, total, cur, now, host);
 
     if (!(gDYYYFSReverseActive && DYYYIsLandscapeFullscreenNow())) {
         memset(dyyyTailEngs, 0, sizeof(dyyyTailEngs));
@@ -4686,12 +4698,18 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
 
     if (looped && !e->handled) {
         e->handled = YES;
-        if (e->tailStartAt <= 0) {
-            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 0x%lx 播完loop，但本轮未记录到进尾窗口（忽略）",
-                          (unsigned long)ptr]);
-        } else if (dyyyRemLastSeenAt >= e->tailStartAt) {
+        BOOL sawRem = (e->tailStartAt > 0 && dyyyRemLastSeenAt >= e->tailStartAt);
+        if (sawRem) {
             DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 播完loop + 本尾窗见过54321 → 抖音自己切，不插手 0x%lx",
                           (unsigned long)ptr]);
+        } else if (e->tailStartAt <= 0) {
+            // v112：未记录到进尾窗口不再忽略，按「无 54321 卡住」处理（仍走 0.6s 复核，抖音若自己切则不推）
+            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 播完loop + 未记录到进尾窗（无54321）→ 按卡住处理 0x%lx total=%.2f → 0.6s 后复核推页",
+                          (unsigned long)ptr, total]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                DYYYProgStuckPush(player, total, now, 0);
+            });
         } else {
             DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 播完loop + 本尾窗未见54321 → 判定卡住重播 0x%lx total=%.2f → 0.6s 后复核推页",
                           (unsigned long)ptr, total]);
