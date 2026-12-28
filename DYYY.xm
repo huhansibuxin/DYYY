@@ -4326,19 +4326,423 @@ static BOOL DYYYIsLandscapeFullscreenNow(void) {
     return win != nil && win.bounds.size.width > win.bounds.size.height;
 }
 
-// === 【已删除】反向全屏「播完自动切下一条」整套代码 ===
-// 老板 2026-10-27 决定：v63~v73 为「抖音播完不切下一条」写的所有代码全部删掉（只留本注释）。
-// 结论（老板实机判断）：抖音本来就会自己切条，以前不切是【老版本音量手势拦截把抖音卡住】导致的，
-//   今天修好手势之后每次都能自己切，所以这套「判播完 + 自己推一页」纯属多余，还会和抖音抢着切 → 连跳两条。
-// 完整做法已存档在 git tag：v2.2-73-reverse-fullscreen-autonext（需要复用时从那里翻）：
-//   ① 抖音自研 TTVideoEngine，从不发任何播完回调，AutoPlay 决策链也拿不到
-//   ② 唯一可靠信号是钩 player:updatePlayTime:canPlayTime:totalTime: 自己按进度算播完
-//      （横屏真在报进度的是 AWELandscapeAdChapterAutoSkipController / AWELandscapeChapterProgressController /
-//        AWELandscapeProgressSliderController / NSKVONotifying_AWELandscapeMediumVideoViewController_hmd_subfix_）
-//   ③ 判完（total-cur≤0.35s）后等 1.0s：抖音切了就不插手，确认没切才 setContentOffset 推一页
-//   ④ 别再试：AVPlayer 播完通知 / AutoPlay 7 SEL / canAutoPlayNextAweme: / 9 个播完切条 SEL /
-//      补发 UIDeviceOrientationDidChangeNotification（会把反向全屏拨回竖屏）
-// ⚠️ 今天修的手势（v61/v62 横屏音量区判据、反向全屏方向强转）保留不动。
+// === 【v108】反向全屏「播完兜底下一条」（仅反向横屏生效） ===
+// 背景：老板报「反向全屏后偶发播完不自动下一条」。
+// 来源：DY778 的尾判门控 + v63~v73 存档实现（tag v2.2-73-reverse-fullscreen-autonext）。
+//   DY778 原样搬不到横屏：① 它只钩竖屏类名清单，v70 实测横屏进度不走这些类（要全类扫描）；
+//   ② 它的兜底推进是竖屏 feed 的 scrollToNextVideo，横屏是 AWELandscapeFeedViewController 的
+//   collectionView 分页；③ 它的播完回调在横屏只会触发 loop 重播（不能用来区分"切了/重播"）。
+// 判据：
+//   ① 仅 gDYYYFSReverseActive && 横屏 生效；竖屏/正向全屏一律不碰。
+//   ② 自然进尾（先在窗口外采样、再进窗口）+ 真正到片尾 或（缓冲已满且原地停住）才判播完。
+//   ③ 判完等 1.0s：出现新引擎（总长不同）或本引擎总长变了 ⇒ 抖音自己切了，不插手。
+//   ④ 没切才 setContentOffset 推一页；1.2s 后复核，没换条且页面也没翻动时最多再补推一次。
+// 日志前缀 [revnext]，走 DYYYSpeedDiag 门控。全部状态只在主线程读写。
+// 历史勿再试：AVPlayer 播完通知 / AutoPlay 7 SEL / canAutoPlayNextAweme: / 9 个播完切条 SEL /
+//   补发 UIDeviceOrientationDidChangeNotification（会把反向全屏拨回竖屏）。
+// ⚠️ 手势与方向修复（v61/v62 横屏音量区判据、反向全屏方向强转）保持不动。
+#define DYYY_PROG_SEL_NAME "player:updatePlayTime:canPlayTime:totalTime:"
+typedef void (*DYYYProgIMP)(id, SEL, id, double, double, double);
+
+#define DYYY_PROG_MAX_HOOKED 128
+static Class dyyyProgClasses[DYYY_PROG_MAX_HOOKED];
+static IMP dyyyProgIMPs[DYYY_PROG_MAX_HOOKED];
+static volatile int dyyyProgHookedCount = 0;
+
+static IMP DYYYProgOrigFor(Class cls) {
+    int n = __atomic_load_n(&dyyyProgHookedCount, __ATOMIC_ACQUIRE);
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        for (int i = 0; i < n; i++) {
+            if (dyyyProgClasses[i] == c) {
+                return dyyyProgIMPs[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+// 引擎表：判「抖音自己切没切」只认「有没有新引擎在播另一条片（总长不同）」
+#define DYYY_PROG_ENG_MAX 8
+typedef struct {
+    uintptr_t ptr;
+    double total;
+    NSTimeInterval lastSeen;
+} DYYYProgEngSlot;
+static DYYYProgEngSlot dyyyProgEngs[DYYY_PROG_ENG_MAX];
+
+static void DYYYProgEngTouch(uintptr_t ptr, double total, NSTimeInterval now, id host) {
+    if (ptr == 0) {
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
+        if (dyyyProgEngs[i].ptr == ptr) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
+            if (dyyyProgEngs[i].ptr == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = 0;
+            for (int i = 1; i < DYYY_PROG_ENG_MAX; i++) {
+                if (dyyyProgEngs[i].lastSeen < dyyyProgEngs[slot].lastSeen) {
+                    slot = i;
+                }
+            }
+        }
+        dyyyProgEngs[slot].ptr = ptr;
+        dyyyProgEngs[slot].lastSeen = 0;
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 引擎表 +0x%lx total=%.2f 来自%@",
+                      (unsigned long)ptr, total, NSStringFromClass([host class])]);
+    }
+    dyyyProgEngs[slot].total = total;
+    dyyyProgEngs[slot].lastSeen = now;
+}
+
+static BOOL DYYYProgNewEngineSince(uintptr_t basePtr, double baseTotal, NSTimeInterval since) {
+    for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
+        DYYYProgEngSlot e = dyyyProgEngs[i];
+        if (e.ptr == 0 || e.ptr == basePtr) {
+            continue;
+        }
+        if (e.lastSeen <= since + 0.01) {
+            continue;
+        }
+        if (fabs(e.total - baseTotal) <= 0.6) {
+            continue;
+        }
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL DYYYProgEngTotalChanged(uintptr_t ptr, double baseTotal) {
+    for (int i = 0; i < DYYY_PROG_ENG_MAX; i++) {
+        if (dyyyProgEngs[i].ptr == ptr) {
+            return fabs(dyyyProgEngs[i].total - baseTotal) > 0.6;
+        }
+    }
+    return NO;
+}
+
+// 尾部状态（仅主线程）
+static uintptr_t dyyyTailPtr = 0;
+static double dyyyTailTotal = 0;
+static BOOL dyyyTailArmed = NO;      // 曾在尾窗外→自然进尾
+static BOOL dyyyTailChecking = NO;   // 本条已判完，等结论/不再重复触发
+static double dyyyTailLastCur = -1;
+static int dyyyTailStill = 0;
+static NSTimeInterval dyyyTailLastAdvanceAt = 0;
+static CGFloat dyyyProgLastTargetOffset = -1;
+
+// 找全屏分页容器（横屏 feed 的 collectionView）
+static UIScrollView *DYYYProgFindPager(CGFloat *stepOut) {
+    UIWindow *win = [DYYYUtils getActiveWindow];
+    if (!win) {
+        return nil;
+    }
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+    UIScrollView *best = nil;
+    CGFloat bestArea = 0;
+    CGFloat bestStep = 0;
+    int guard = 0;
+    while (stack.count > 0 && guard++ < 8000) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)v;
+            CGSize b = sv.bounds.size;
+            CGSize cs = sv.contentSize;
+            if (b.width > 120.0 && b.height > 120.0) {
+                BOOL vScroll = (cs.height > b.height * 1.5 && cs.width <= b.width * 1.3);
+                BOOL hScroll = (cs.width > b.width * 1.5 && cs.height <= b.height * 1.3);
+                if (vScroll || hScroll) {
+                    CGFloat area = b.width * b.height;
+                    if (area > bestArea) {
+                        bestArea = area;
+                        best = sv;
+                        bestStep = vScroll ? b.height : b.width;
+                    }
+                }
+            }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    if (stepOut) {
+        *stepOut = bestStep;
+    }
+    return best;
+}
+
+static BOOL DYYYProgAdvancePage(NSString **detailOut) {
+    CGFloat step = 0;
+    UIScrollView *sv = DYYYProgFindPager(&step);
+    if (!sv || step < 50.0) {
+        if (detailOut) *detailOut = @"未找到翻页容器";
+        return NO;
+    }
+    CGSize b = sv.bounds.size;
+    CGSize cs = sv.contentSize;
+    CGPoint off = sv.contentOffset;
+    BOOL vertical = (cs.height > b.height * 1.5);
+    CGFloat maxOffset = vertical ? (cs.height - b.height) : (cs.width - b.width);
+    CGFloat cur = vertical ? off.y : off.x;
+    if (sv.isTracking || sv.isDragging || sv.isDecelerating) {
+        if (detailOut) *detailOut = @"用户手势中，本次不推";
+        return NO;
+    }
+    if (dyyyProgLastTargetOffset > cur + step * 3.0) {
+        dyyyProgLastTargetOffset = cur;
+    }
+    CGFloat base = cur;
+    if (dyyyProgLastTargetOffset > base) {
+        base = dyyyProgLastTargetOffset;
+    }
+    CGFloat curPage = round(base / step);
+    CGFloat target = (curPage + 1) * step;
+    if (target > maxOffset + 1.0) {
+        if (detailOut) *detailOut = [NSString stringWithFormat:@"已是末页 cur=%.0f max=%.0f", cur, maxOffset];
+        return NO;
+    }
+    dyyyProgLastTargetOffset = target;
+    if (vertical) {
+        [sv setContentOffset:CGPointMake(off.x, target) animated:YES];
+    } else {
+        [sv setContentOffset:CGPointMake(target, off.y) animated:YES];
+    }
+    if (detailOut) {
+        *detailOut = [NSString stringWithFormat:@"%@ %@ cur=%.0f→%.0f step=%.0f max=%.0f",
+                      NSStringFromClass([sv class]), vertical ? @"纵向" : @"横向", cur, target, step, maxOffset];
+    }
+    return YES;
+}
+
+static void DYYYProgVerifyAndPush(id player, double total, NSTimeInterval endAt, int attempt) {
+    uintptr_t ptr = (uintptr_t)player;
+    if (!(gDYYYFSReverseActive && DYYYIsLandscapeFullscreenNow())) {
+        return;
+    }
+    if (ptr != dyyyTailPtr || fabs(total - dyyyTailTotal) > 0.6) {
+        return;   // 期间已换条
+    }
+    BOOL switched = DYYYProgNewEngineSince(ptr, total, endAt) || DYYYProgEngTotalChanged(ptr, total);
+    if (switched) {
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 等 1.0s 后抖音自己切了 → 不插手 (attempt=%d)", attempt]);
+        dyyyTailChecking = NO;
+        return;
+    }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (attempt == 0 && now - dyyyTailLastAdvanceAt < 1.5) {
+        return;   // 同一次播完被多个 host 类重复回报
+    }
+    dyyyTailLastAdvanceAt = now;
+    NSString *detail = nil;
+    BOOL ok = DYYYProgAdvancePage(&detail);
+    DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 等 1.0s 后未切 → %@：%@ (attempt=%d)",
+                  ok ? @"自己推一页" : @"推页失败", detail ?: @"?", attempt]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (ptr != dyyyTailPtr || fabs(total - dyyyTailTotal) > 0.6) {
+            return;
+        }
+        BOOL sw2 = DYYYProgNewEngineSince(ptr, total, endAt) || DYYYProgEngTotalChanged(ptr, total);
+        CGFloat step = 0;
+        UIScrollView *sv = DYYYProgFindPager(&step);
+        CGFloat curOff = -1;
+        if (sv) {
+            CGSize b = sv.bounds.size, cs = sv.contentSize;
+            curOff = (cs.height > b.height * 1.5) ? sv.contentOffset.y : sv.contentOffset.x;
+        }
+        BOOL moved = (sv != nil && dyyyProgLastTargetOffset >= 0 && fabs(curOff - dyyyProgLastTargetOffset) <= step * 0.6);
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 推页 1.2s 复核 换条=%d 页已翻=%d 容器=%@ offset=%.0f 目标=%.0f",
+                      (int)sw2, (int)moved, sv ? NSStringFromClass([sv class]) : @"无", curOff, dyyyProgLastTargetOffset]);
+        if (!sw2 && moved && attempt == 0) {
+            // 页面翻过去了但内容没换：给抖音一点时间，不连环补推（防一次跳两条）
+            DYYYSpeedDiag(@"[revnext] 页已翻但未换条，不再补推");
+        } else if (!sw2 && !moved && attempt == 0) {
+            DYYYSpeedDiag(@"[revnext] 未翻也未换条 → 补推一次");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                DYYYProgVerifyAndPush(player, total, endAt, 1);
+            });
+        }
+    });
+}
+
+static void DYYYProgObserve(id host, id player, double cur, double canPlay, double total);
+
+static void dyyyProgThunk(id self, SEL _cmd, id player, double cur, double canPlay, double total) {
+    IMP orig = DYYYProgOrigFor(object_getClass(self));
+    if (orig) {
+        ((DYYYProgIMP)orig)(self, _cmd, player, cur, canPlay, total);
+    }
+    DYYYProgObserve(self, player, cur, canPlay, total);
+}
+
+static void DYYYProgObserve(id host, id player, double cur, double canPlay, double total) {
+    if (![NSThread isMainThread]) {
+        if (gDYYYFSReverseActive) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                DYYYProgObserve(host, player, cur, canPlay, total);
+            });
+        }
+        return;
+    }
+    if (!player || !isfinite(cur) || !isfinite(total) || total <= 1.0 || cur < 0.0 || cur > total + 5.0) {
+        return;
+    }
+    uintptr_t ptr = (uintptr_t)player;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    DYYYProgEngTouch(ptr, total, now, host);
+
+    if (!(gDYYYFSReverseActive && DYYYIsLandscapeFullscreenNow())) {
+        dyyyTailPtr = 0;
+        dyyyTailArmed = NO;
+        dyyyTailChecking = NO;
+        dyyyTailStill = 0;
+        dyyyTailLastCur = -1;
+        return;
+    }
+    double window = MIN(1.0, total * 0.25);
+    if (ptr != dyyyTailPtr || fabs(total - dyyyTailTotal) > 0.6) {
+        if (dyyyTailPtr != 0) {
+            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 换条 0x%lx→0x%lx total %.2f→%.2f",
+                          (unsigned long)dyyyTailPtr, (unsigned long)ptr, dyyyTailTotal, total]);
+        }
+        dyyyTailPtr = ptr;
+        dyyyTailTotal = total;
+        dyyyTailArmed = NO;
+        dyyyTailChecking = NO;
+        dyyyTailStill = 0;
+        dyyyTailLastCur = -1;
+        dyyyProgLastTargetOffset = -1;
+    }
+    double remain = total - cur;
+    if (remain > window + 2.0) {
+        dyyyTailStill = 0;
+        return;
+    }
+    if (remain > window) {
+        if (!dyyyTailArmed) {
+            dyyyTailArmed = YES;
+            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 自然进尾 0x%lx(%@) cur=%.2f/%.2f window=%.2f",
+                          (unsigned long)ptr, NSStringFromClass([host class]), cur, total, window]);
+        }
+        dyyyTailStill = 0;
+        return;
+    }
+    if (!dyyyTailArmed || dyyyTailChecking) {
+        return;
+    }
+    BOOL atEnd = (remain <= 0.001);
+    BOOL buffered = isfinite(canPlay) && canPlay >= total - 0.05;
+    if (dyyyTailLastCur >= 0.0 && fabs(cur - dyyyTailLastCur) < 0.0001) {
+        dyyyTailStill++;
+    } else {
+        dyyyTailStill = 0;
+    }
+    dyyyTailLastCur = cur;
+    BOOL stationary = (dyyyTailStill >= 3) && buffered;
+    if (!atEnd && !stationary) {
+        return;
+    }
+    dyyyTailChecking = YES;
+    DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 判播完(%@) 0x%lx(%@) cur=%.2f/%.2f canPlay=%.2f still=%d",
+                  atEnd ? @"到片尾" : @"原地停住", (unsigned long)ptr,
+                  NSStringFromClass([host class]), cur, total, canPlay, dyyyTailStill]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        DYYYProgVerifyAndPush(player, total, now, 0);
+    });
+}
+
+// 安装：全类扫描「自己 method list 里就有这个 SEL」的类，逐个签名校验后钩上（v70 教训：不能猜类名）。
+static void DYYYAPInstallReverseNextProgressHooks(void) {
+    static BOOL sStarted = NO;
+    if (sStarted) {
+        return;
+    }
+    sStarted = YES;
+    SEL sel = sel_registerName(DYYY_PROG_SEL_NAME);
+    int clsCount = objc_getClassList(NULL, 0);
+    if (clsCount <= 0) {
+        DYYYSpeedDiag(@"[revnext] objc_getClassList 失败，进度钩未装");
+        return;
+    }
+    Class *all = (Class *)malloc(sizeof(Class) * (size_t)clsCount);
+    if (!all) {
+        return;
+    }
+    clsCount = objc_getClassList(all, clsCount);
+    NSMutableArray<NSValue *> *targets = [NSMutableArray array];
+    for (int i = 0; i < clsCount; i++) {
+        Class cls = all[i];
+        const char *nm = class_getName(cls);
+        if (!nm || nm[0] == '_' || strchr(nm, '.')) {
+            continue;   // 跳过 _ 开头 / Swift 命名类
+        }
+        unsigned int mcount = 0;
+        Method *ms = class_copyMethodList(cls, &mcount);
+        if (!ms) {
+            continue;
+        }
+        for (unsigned int j = 0; j < mcount; j++) {
+            if (method_getName(ms[j]) != sel) {
+                continue;
+            }
+            char rt[8] = {0};
+            method_getReturnType(ms[j], rt, sizeof(rt));
+            BOOL ok = (rt[0] == 'v') && (method_getNumberOfArguments(ms[j]) == 6);
+            if (ok) {
+                for (unsigned int a = 3; a <= 5; a++) {
+                    char *t = method_copyArgumentType(ms[j], a);
+                    if (!t || t[0] != 'd') {
+                        ok = NO;
+                    }
+                    if (t) {
+                        free(t);
+                    }
+                }
+            }
+            if (ok) {
+                [targets addObject:[NSValue valueWithPointer:(__bridge void *)cls]];
+            }
+            break;
+        }
+        free(ms);
+    }
+    free(all);
+    void (^install)(void) = ^{
+        int hooked = 0;
+        for (NSValue *v in targets) {
+            if (hooked >= DYYY_PROG_MAX_HOOKED) {
+                break;
+            }
+            Class cls = (Class)[v pointerValue];
+            IMP oldImp = NULL;
+            MSHookMessageEx(cls, sel, (IMP)dyyyProgThunk, &oldImp);
+            if (oldImp) {
+                dyyyProgClasses[hooked] = cls;
+                dyyyProgIMPs[hooked] = oldImp;
+                hooked++;
+                DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进度钩已挂 %s", class_getName(cls)]);
+            }
+        }
+        __atomic_store_n(&dyyyProgHookedCount, hooked, __ATOMIC_RELEASE);
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进度钩安装完成 共 %d 个类（候选=%lu）", hooked, (unsigned long)targets.count]);
+    };
+    if ([NSThread isMainThread]) {
+        install();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), install);
+    }
+}
 
 
 
@@ -17408,6 +17812,12 @@ static void DYYYClampPoolCapacities(void) {
     }
 
     DYYYMigrateCombinedHDRModeIfNeeded();
+
+    // 【v108】反向全屏播完兜底：2s 后全类扫描挂进度浮点（只写状态，反向横屏才生效）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        DYYYAPInstallReverseNextProgressHooks();
+    });
 
     // 【v81/v83】图片内存缓存上限：类与 setter 都在才挂，然后立刻补一次（抖音可能在我们之前就设过了）
     Class imgCfgCls = objc_getClass("BDImageCacheConfig");
