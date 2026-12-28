@@ -4517,14 +4517,18 @@ static BOOL DYYYProgAdvancePage(NSString **detailOut) {
         if (detailOut) *detailOut = @"用户手势中，本次不推";
         return NO;
     }
-    if (dyyyProgLastTargetOffset > cur + step * 3.0) {
+    // v114：旧目标若明显在当前实际位置之后（用户滑回上一条 / 上次推页未到位）→ 以当前实际位置为基，
+    //       绝不能用旧目标把「当前页的下一条」跨过去
+    if (dyyyProgLastTargetOffset > cur + step * 0.6) {
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 推页基座校正：旧目标%.0f 实际%.0f → 以实际位置为基", dyyyProgLastTargetOffset, cur]);
         dyyyProgLastTargetOffset = cur;
     }
     CGFloat base = cur;
     if (dyyyProgLastTargetOffset > base) {
         base = dyyyProgLastTargetOffset;
     }
-    CGFloat curPage = round(base / step);
+    // v114：页号用 floor(带 0.25 页容差)，避免分页动画中途按 round 误算到下一页
+    CGFloat curPage = floor((base + step * 0.25) / step);
     CGFloat target = (curPage + 1) * step;
     if (target > maxOffset + 1.0) {
         if (detailOut) *detailOut = [NSString stringWithFormat:@"已是末页 cur=%.0f max=%.0f", cur, maxOffset];
@@ -4554,6 +4558,7 @@ typedef struct {
     double lastCur;
     NSTimeInterval lastSeen;
     NSTimeInterval tailStartAt;   // 本轮进入尾窗的时间（0 = 未进尾 / 已出结论）
+    double tailStartRem;          // 进入尾窗时的剩余秒数（判断本窗口是否覆盖了 54321 出现区间）
     BOOL handled;                 // 本轮 loop 已判定过（防重复触发）
 } DYYYTailEng;
 static DYYYTailEng dyyyTailEngs[DYYY_TAIL_ENG_MAX];
@@ -4747,11 +4752,14 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
     if (remain > 8.0 && e->handled) {
         e->handled = NO;
         e->tailStartAt = 0;
+        e->tailStartRem = 0;
+        DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 离开尾区重新武装 0x%lx remain=%.1f", (unsigned long)ptr, remain]);
     }
 
     if (remain <= 6.0 && remain >= -0.5 && !e->handled) {
         if (e->tailStartAt <= 0) {
             e->tailStartAt = now;
+            e->tailStartRem = remain;
             dyyyRemLogged = NO;
             DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾6s 0x%lx cur=%.2f/%.2f canPlay=%.2f",
                           (unsigned long)ptr, cur, total, canPlay]);
@@ -4767,15 +4775,16 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
                 }
             }
         }
-        // v113 提前判定：正常 54321 在 rem 4.3~5.2s 出现（进尾后 0.8~1.7s 内）；进尾满 3.0s 从未见过且进度正常前进
-        //   → 必然不出现，直接提前切，不等播完重播（省掉约 3 秒片尾 + 0.6s 确认）
-        if (e->tailStartAt > 0 && now - e->tailStartAt >= 3.0 &&
-            remain <= 3.0 && remain > 0.3 &&
+        // v114 提前判定（改为按视频剩余时间，不再按真实秒数——1.5x 倍速下 3 秒真实=4.5 秒视频，v113 实测触发时 rem 只剩 1.3）：
+        //   尾窗起点 rem>=5.0（覆盖 54321 出现区间 4.3~5.2）→ 当前 rem<=3.5 从未见过且进度正常前进
+        //   → 必然不出现，提前约 3.5 秒视频时间切，不等播完重播
+        if (e->tailStartAt > 0 && e->tailStartRem >= 5.0 &&
+            remain <= 3.5 && remain > 0.3 &&
             dyyyRemLastSeenAt < e->tailStartAt &&
             dyyyPrevCur > 0.0 && cur > dyyyPrevCur + 0.05 && now - dyyyPrevSeen < 1.5) {
             e->handled = YES;
-            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾3s未见54321（rem=%.2f 进度在前进）→ 提前判定无倒计时，0.3s 后复核推页 0x%lx",
-                          remain, (unsigned long)ptr]);
+            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾起rem=%.1f 至rem=%.2f 未见54321（进度在前进）→ 提前判定无倒计时，0.3s 后复核推页 0x%lx",
+                          e->tailStartRem, remain, (unsigned long)ptr]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 DYYYProgStuckPush(player, total, now, 0);
