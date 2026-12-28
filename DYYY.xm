@@ -4356,20 +4356,39 @@ static BOOL DYYYIsLandscapeFullscreenNow(void) {
 typedef void (*DYYYProgIMP)(id, SEL, id, double, double, double);
 
 #define DYYY_PROG_MAX_HOOKED 128
-static Class dyyyProgClasses[DYYY_PROG_MAX_HOOKED];
-static IMP dyyyProgIMPs[DYYY_PROG_MAX_HOOKED];
-static volatile int dyyyProgHookedCount = 0;
 
-static IMP DYYYProgOrigFor(Class cls) {
-    int n = __atomic_load_n(&dyyyProgHookedCount, __ATOMIC_ACQUIRE);
-    for (Class c = cls; c; c = class_getSuperclass(c)) {
-        for (int i = 0; i < n; i++) {
-            if (dyyyProgClasses[i] == c) {
-                return dyyyProgIMPs[i];
-            }
+// 【v115】每个被钩类独立 trampoline（imp_implementationWithBlock 绑定各自的 oldImp）。
+// 旧实现所有类共用一个 thunk，orig 靠 object_getClass(self) 反查 class→oldImp 表：
+// 子类原实现内部若调 [super 同方法]（父类也被钩），父类那次派发进 thunk 后按 self 的类反查，
+// 又拿回子类 oldImp → 子类 orig → [super] → 死循环爆栈（IPS 证据：AwemeCore ca3ded8 ↔ DYYY 反复 500+ 帧，
+// "设置→喜欢" 页面必现）。改为按类绑定后，super 链每层各拿自己的 orig，自然终止。
+// 另加线程内同类重入保护：任何形态的自递归（如原实现回调同对象同 selector）直接拦截，绝不爆栈。
+#define DYYY_PROG_ACTIVE_MAX 16
+static __thread const void *dyyyProgActiveStack[DYYY_PROG_ACTIVE_MAX];
+static __thread int dyyyProgActiveTop = 0;
+static volatile int dyyyProgRecursionGuards = 0;
+
+static void DYYYProgObserve(id host, id player, double cur, double canPlay, double total);
+
+static void DYYYProgInvokeOrig(Class cls, SEL sel, IMP orig, id self, id player, double cur, double canPlay, double total) {
+    for (int i = 0; i < dyyyProgActiveTop; i++) {
+        if (dyyyProgActiveStack[i] == (const void *)cls) {
+            __sync_fetch_and_add(&dyyyProgRecursionGuards, 1);
+            return;
         }
     }
-    return NULL;
+    BOOL pushed = NO;
+    if (dyyyProgActiveTop < DYYY_PROG_ACTIVE_MAX) {
+        dyyyProgActiveStack[dyyyProgActiveTop++] = (const void *)cls;
+        pushed = YES;
+    }
+    if (orig) {
+        ((DYYYProgIMP)orig)(self, sel, player, cur, canPlay, total);
+    }
+    if (pushed) {
+        dyyyProgActiveTop--;
+    }
+    DYYYProgObserve(self, player, cur, canPlay, total);
 }
 
 // 引擎表：判「抖音自己切没切」只认「同引擎总长变了」或「其它引擎确实在播另一条片（有实际进度）」
@@ -4794,16 +4813,6 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
     }
 }
 
-static void DYYYProgObserve(id host, id player, double cur, double canPlay, double total);
-
-static void dyyyProgThunk(id self, SEL _cmd, id player, double cur, double canPlay, double total) {
-    IMP orig = DYYYProgOrigFor(object_getClass(self));
-    if (orig) {
-        ((DYYYProgIMP)orig)(self, _cmd, player, cur, canPlay, total);
-    }
-    DYYYProgObserve(self, player, cur, canPlay, total);
-}
-
 // 安装：全类扫描「自己 method list 里就有这个 SEL」的类，逐个签名校验后钩上（v70 教训：不能猜类名）。
 static void DYYYAPInstallReverseNextProgressHooks(void) {
     static BOOL sStarted = NO;
@@ -4867,16 +4876,16 @@ static void DYYYAPInstallReverseNextProgressHooks(void) {
                 break;
             }
             Class cls = (Class)[v pointerValue];
-            IMP oldImp = NULL;
-            MSHookMessageEx(cls, sel, (IMP)dyyyProgThunk, &oldImp);
+            __block IMP oldImp = NULL;
+            IMP newImp = imp_implementationWithBlock(^(id self, id player, double cur, double canPlay, double total) {
+                DYYYProgInvokeOrig(cls, sel, oldImp, self, player, cur, canPlay, total);
+            });
+            MSHookMessageEx(cls, sel, newImp, &oldImp);
             if (oldImp) {
-                dyyyProgClasses[hooked] = cls;
-                dyyyProgIMPs[hooked] = oldImp;
                 hooked++;
                 DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进度钩已挂 %s", class_getName(cls)]);
             }
         }
-        __atomic_store_n(&dyyyProgHookedCount, hooked, __ATOMIC_RELEASE);
         DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进度钩安装完成 共 %d 个类（候选=%lu）", hooked, (unsigned long)targets.count]);
     };
     if ([NSThread isMainThread]) {
