@@ -876,13 +876,6 @@ static void DYYYRememberCurrentPlayerVC(id vc) {
 // TTVideoEngineOwnPlayer 上所有单参数数值型 speed setter，全部钳回目标倍速（按真实
 // encoding 分派 f/d，arm64 CGFloat=double 混用会读错寄存器）；③ 钩 speed getter，
 // 仅在值变化时记 [engine-state]，区分「另一条 setter 路径」vs「引擎内部自行回退」。
-// 【v120 回退 v119 引擎钩】v119 把三张表换成 imp_implementationWithBlock + __block IMP
-// trampoline，安装期在 MSHookMessageEx 后执行 `*outOrig = oldImp`，而三处调用都传 NULL ⇒
-// 启动期空指针 trap + 深度递归爆栈（EXC_BREAKPOINT/SIGTRAP，506 帧栈溢出，IPS 实证）。
-// 且 imp_implementationWithBlock 会 _Block_copy 把 __block IMP 迁移到堆，MSHookMessageEx
-// 写入的是栈 byref 副本，block 内读到的 oldImp 仍是 NULL，原实现会被吞掉。
-// 现回退到 v118 已长期实机验证的 C 函数 thunk + 静态 orig 表；按类精确区分 orig 的隐患
-// 需另行设计（不做高风险的动态 trampoline 改造），本版优先保证启动稳定。
 typedef struct {
     SEL sel;
     IMP origF; // float 变体原始实现
@@ -1005,6 +998,9 @@ static double dyyyEngineGetSpeedThunkD(id self, SEL _cmd) {
 // 被证实真正驱动内核速率的入口（钳它之后 getter 立刻读到 1.5）；engine 包装层的
 // setPlaybackSpeed: 在 37.5 是死方法（钳后 getter 仍读 1.0）。回调的 player 参数就是
 // 播放器对象本身，直接对它重焊，不需要全局引用。
+static DYYYEngineSpeedHookEntry dyyyEngineRateChangedHooks[4];
+static int dyyyEngineRateChangedHookCount = 0;
+
 // 对 target 按 setPlayerPlaybackSpeed: > setPlaybackSpeed: > setPlaybackRate: 优先级
 // 施加速率，按真实 encoding 分派 float/double
 static void DYYYApplySpeedToObject(id target, double speed) {
@@ -1058,9 +1054,6 @@ static void DYYYHandleRateChangedReport(id self, id player, double rate, NSStrin
         DYYYApplySpeedToObject(self, target);
     }
 }
-
-static DYYYEngineSpeedHookEntry dyyyEngineRateChangedHooks[4];
-static int dyyyEngineRateChangedHookCount = 0;
 
 static void dyyyEngineRateChangedThunkF(id self, SEL _cmd, id player, float rate) {
     IMP orig = DYYYEngineHookOrigFor(dyyyEngineRateChangedHooks, dyyyEngineRateChangedHookCount, _cmd, NO);
@@ -1834,15 +1827,7 @@ static void DYYYInstallAutoCloseObservers(void) {
 %end
 
 // 只读缓存：为「后台播放定时关闭」提供播放态投票的实例，不改任何返回值。
-// 【v119】原来只在 backgroundIsPlaying getter 上缓存，若后台定时关闭到期时该 getter
-// 从未被调用，实例为 nil ⇒ 投票恒 0 ⇒ 补判两次后放弃（到点不弹关闭确认）。
-// 补上 -init 这个必达中性入口，实例一创建即被缓存；两个 hook 都只写 weak 缓存后 %orig。
 %hook AWEAwemeBackgroundPlayModule
-- (id)init {
-    self = %orig;
-    dyyyBGPlayModuleInstance = self;
-    return self;
-}
 - (BOOL)backgroundIsPlaying {
     dyyyBGPlayModuleInstance = self;
     return %orig;
@@ -4188,17 +4173,17 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
         //   尾窗起点 rem>=5.0 已完整覆盖；阈值从 3.5 收紧到 1.5 视频秒（1.5x 下约 1.0 秒真实
         //   + 0.3s 复核 ≈ 提前 1.2~1.3 秒），修正 v114/v116 提前两三秒跳的问题。
         //   若此窗口因进度回调稀疏错过，仍有「播完 loop + 0.6s 复核」兜底，不会失效。
-        // 【v119 鲁棒性】进度前进增加「速率合理性」上限（≤4 视频秒/真实秒，覆盖 1.5x/长按 3x）：
-        // v118 日志出现过 canPlay=19.52 而 cur=319.38 的缓冲/seek 异常，若下一帧 cur 发生跳变，
-        // 单凭 cur > prevCur 会把 seek 误当成"正常播到片尾"→ 误推页。跳变帧直接跳过本轮判定，
-        // 后续正常帧或「播完 loop + 0.6s 复核」仍会兜底，不漏推。
+        //   进度前进加「速率合理性」上限（≤4 视频秒/真实秒，覆盖 1.5x/长按 3x）：
+        //   正常帧不会跳变；若发生缓冲/seek 式跳变（如 canPlay 落后 cur 很多），跳变帧不判，
+        //   后续正常帧或「播完 loop + 0.6s 复核」仍会兜底，不漏推。
         double dyyyProgElapsed = now - dyyyPrevSeen;
         BOOL dyyyProgPlausible = (dyyyPrevCur > 0.0 && dyyyProgElapsed > 0.05 && dyyyProgElapsed < 1.5 &&
                                   cur > dyyyPrevCur + 0.05 &&
                                   (cur - dyyyPrevCur) <= dyyyProgElapsed * 4.0 + 0.5);
         if (e->tailStartAt > 0 && e->tailStartRem >= 5.0 &&
             remain <= 1.5 && remain > 0.3 &&
-            dyyyRemLastSeenAt < e->tailStartAt && dyyyProgPlausible) {
+            dyyyRemLastSeenAt < e->tailStartAt &&
+            dyyyProgPlausible) {
             e->handled = YES;
             DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾起rem=%.1f 至rem=%.2f 未见54321（进度在前进）→ 提前判定无倒计时，0.3s 后复核推页 0x%lx canPlay=%.2f",
                           e->tailStartRem, remain, (unsigned long)ptr, canPlay]);
@@ -15913,8 +15898,8 @@ static void DYYYNoWebViewLogStack(NSString *what) {
     }
     NSArray *syms = [NSThread callStackSymbols];
     NSMutableString *buf = [NSMutableString string];
-    // 【v119】只打前 3 帧并合并成一行：3 次 × 15 行 = 45 行启动日志压成 3 行，
-    // 保留足够定位信息，避免 [webview] 长期占日志最大项。
+    // 只打最上面的 3 帧并合并成一行：3 次 × 15 行 = 45 行启动日志压成 3 行，
+    // 仍保留足够定位信息，避免 [webview] 长期占日志最大项。
     NSUInteger limit = MIN(syms.count, (NSUInteger)4);
     for (NSUInteger i = 1; i < limit; i++) {
         [buf appendFormat:@" | #%lu %@", (unsigned long)i, syms[i]];
