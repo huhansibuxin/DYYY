@@ -4934,11 +4934,12 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
                 }
             }
         }
-        // v114 提前判定（改为按视频剩余时间，不再按真实秒数——1.5x 倍速下 3 秒真实=4.5 秒视频，v113 实测触发时 rem 只剩 1.3）：
-        //   尾窗起点 rem>=5.0（覆盖 54321 出现区间 4.3~5.2）→ 当前 rem<=3.5 从未见过且进度正常前进
-        //   → 必然不出现，提前约 3.5 秒视频时间切，不等播完重播
+        // v117 提前判定（按视频剩余时间）：54321 出现区间为 rem≈3.3~5.9（v115/v116 实证），
+        //   尾窗起点 rem>=5.0 已完整覆盖；阈值从 3.5 收紧到 1.5 视频秒（1.5x 下约 1.0 秒真实
+        //   + 0.3s 复核 ≈ 提前 1.2~1.3 秒），修正 v114/v116 提前两三秒跳的问题。
+        //   若此窗口因进度回调稀疏错过，仍有「播完 loop + 0.6s 复核」兜底，不会失效。
         if (e->tailStartAt > 0 && e->tailStartRem >= 5.0 &&
-            remain <= 3.5 && remain > 0.3 &&
+            remain <= 1.5 && remain > 0.3 &&
             dyyyRemLastSeenAt < e->tailStartAt &&
             dyyyPrevCur > 0.0 && cur > dyyyPrevCur + 0.05 && now - dyyyPrevSeen < 1.5) {
             e->handled = YES;
