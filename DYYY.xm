@@ -876,54 +876,53 @@ static void DYYYRememberCurrentPlayerVC(id vc) {
 // TTVideoEngineOwnPlayer 上所有单参数数值型 speed setter，全部钳回目标倍速（按真实
 // encoding 分派 f/d，arm64 CGFloat=double 混用会读错寄存器）；③ 钩 speed getter，
 // 仅在值变化时记 [engine-state]，区分「另一条 setter 路径」vs「引擎内部自行回退」。
-typedef struct {
-    SEL sel;
-    IMP origF; // float 变体原始实现
-    IMP origD; // double 变体原始实现
-} DYYYEngineSpeedHookEntry;
-
-static DYYYEngineSpeedHookEntry dyyyEngineSpeedSetHooks[16];
+// 【v119 修 v115 同类隐患】原实现按 SEL 查表拿 oldImp，而 TTVideoEngine 与
+// TTVideoEngineOwnPlayer 都定义了 setPlaybackSpeed:，两张 entry 共存时永远命中第一个类的
+// orig，OwnPlayer 调用会错转发到 TTVideoEngine 实现（float/double 混用时还可能取到 NULL）。
+// 现改为每个 (类, SEL) 生成独立 imp_implementationWithBlock trampoline，直接捕获该类自己的
+// oldImp，[super 同方法] 链逐层正确，彻底消除查表错配与递归风险。
 static int dyyyEngineSpeedSetHookCount = 0;
-static DYYYEngineSpeedHookEntry dyyyEngineSpeedGetHooks[8];
 static int dyyyEngineSpeedGetHookCount = 0;
+static int dyyyEngineRateChangedHookCount = 0;
 
-static IMP DYYYEngineHookOrigFor(DYYYEngineSpeedHookEntry *table, int count, SEL sel, BOOL wantDouble) {
-    for (int i = 0; i < count; i++) {
-        if (sel_isEqual(table[i].sel, sel)) {
-            return wantDouble ? table[i].origD : table[i].origF;
-        }
-    }
-    return NULL;
-}
+static void DYYYReportEngineSpeedRead(id self, SEL _cmd, double value);
+static void DYYYHandleRateChangedReport(id self, id player, double rate, NSString *selName);
 
-static void dyyyEngineSetSpeedThunkF(id self, SEL _cmd, float speed) {
-    IMP orig = DYYYEngineHookOrigFor(dyyyEngineSpeedSetHooks, dyyyEngineSpeedSetHookCount, _cmd, NO);
-    float out = speed;
-    if (DYYYShouldHandleSpeedFeatures() && !dyyyLongPressFastSpeedActive && !dyyyLongPressLockedSpeedActive && speed > 0.01f) {
-        double target = DYYYConfiguredPlaybackSpeed();
-        if (target > 0.0 && fabs((double)speed - target) > 0.001) {
-            DYYYSpeedDiag([NSString stringWithFormat:@"[engine-speed] <%p> %@.%@ req=%.3f -> %.3f", self, NSStringFromClass([self class]), NSStringFromSelector(_cmd), (double)speed, target]);
-            out = (float)target;
-        }
+static IMP DYYYEngineMakeSetterImp(Class cls, SEL sel, BOOL isFloat, IMP *outOrig) {
+    __block IMP oldImp = NULL;
+    IMP newImp;
+    if (isFloat) {
+        newImp = imp_implementationWithBlock(^(id self, float speed) {
+            float out = speed;
+            if (DYYYShouldHandleSpeedFeatures() && !dyyyLongPressFastSpeedActive && !dyyyLongPressLockedSpeedActive && speed > 0.01f) {
+                double target = DYYYConfiguredPlaybackSpeed();
+                if (target > 0.0 && fabs((double)speed - target) > 0.001) {
+                    DYYYSpeedDiag([NSString stringWithFormat:@"[engine-speed] <%p> %@.%@ req=%.3f -> %.3f", self, NSStringFromClass([self class]), NSStringFromSelector(sel), (double)speed, target]);
+                    out = (float)target;
+                }
+            }
+            if (oldImp) {
+                ((void (*)(id, SEL, float))oldImp)(self, sel, out);
+            }
+        });
+    } else {
+        newImp = imp_implementationWithBlock(^(id self, double speed) {
+            double out = speed;
+            if (DYYYShouldHandleSpeedFeatures() && !dyyyLongPressFastSpeedActive && !dyyyLongPressLockedSpeedActive && speed > 0.01) {
+                double target = DYYYConfiguredPlaybackSpeed();
+                if (target > 0.0 && fabs(speed - target) > 0.001) {
+                    DYYYSpeedDiag([NSString stringWithFormat:@"[engine-speed] <%p> %@.%@ req=%.3f -> %.3f", self, NSStringFromClass([self class]), NSStringFromSelector(sel), speed, target]);
+                    out = target;
+                }
+            }
+            if (oldImp) {
+                ((void (*)(id, SEL, double))oldImp)(self, sel, out);
+            }
+        });
     }
-    if (orig) {
-        ((void (*)(id, SEL, float))orig)(self, _cmd, out);
-    }
-}
-
-static void dyyyEngineSetSpeedThunkD(id self, SEL _cmd, double speed) {
-    IMP orig = DYYYEngineHookOrigFor(dyyyEngineSpeedSetHooks, dyyyEngineSpeedSetHookCount, _cmd, YES);
-    double out = speed;
-    if (DYYYShouldHandleSpeedFeatures() && !dyyyLongPressFastSpeedActive && !dyyyLongPressLockedSpeedActive && speed > 0.01) {
-        double target = DYYYConfiguredPlaybackSpeed();
-        if (target > 0.0 && fabs(speed - target) > 0.001) {
-            DYYYSpeedDiag([NSString stringWithFormat:@"[engine-speed] <%p> %@.%@ req=%.3f -> %.3f", self, NSStringFromClass([self class]), NSStringFromSelector(_cmd), speed, target]);
-            out = target;
-        }
-    }
-    if (orig) {
-        ((void (*)(id, SEL, double))orig)(self, _cmd, out);
-    }
+    MSHookMessageEx(cls, sel, newImp, &oldImp);
+    *outOrig = oldImp;
+    return newImp;
 }
 
 // getter 只做状态记录（值变化才写），用于判断引擎真实速率何时回退。
@@ -978,18 +977,25 @@ static void DYYYReportEngineSpeedRead(id self, SEL _cmd, double value) {
     DYYYSpeedDiag([NSString stringWithFormat:@"[engine-state] <%p> %@.%@=%.3f", self, NSStringFromClass([self class]), NSStringFromSelector(_cmd), value]);
 }
 
-static float dyyyEngineGetSpeedThunkF(id self, SEL _cmd) {
-    IMP orig = DYYYEngineHookOrigFor(dyyyEngineSpeedGetHooks, dyyyEngineSpeedGetHookCount, _cmd, NO);
-    float v = orig ? ((float (*)(id, SEL))orig)(self, _cmd) : 0.0f;
-    DYYYReportEngineSpeedRead(self, _cmd, (double)v);
-    return v;
-}
-
-static double dyyyEngineGetSpeedThunkD(id self, SEL _cmd) {
-    IMP orig = DYYYEngineHookOrigFor(dyyyEngineSpeedGetHooks, dyyyEngineSpeedGetHookCount, _cmd, YES);
-    double v = orig ? ((double (*)(id, SEL))orig)(self, _cmd) : 0.0;
-    DYYYReportEngineSpeedRead(self, _cmd, v);
-    return v;
+static IMP DYYYEngineMakeGetterImp(Class cls, SEL sel, BOOL isDouble, IMP *outOrig) {
+    __block IMP oldImp = NULL;
+    IMP newImp;
+    if (isDouble) {
+        newImp = imp_implementationWithBlock(^double(id self) {
+            double v = oldImp ? ((double (*)(id, SEL))oldImp)(self, sel) : 0.0;
+            DYYYReportEngineSpeedRead(self, sel, v);
+            return v;
+        });
+    } else {
+        newImp = imp_implementationWithBlock(^float(id self) {
+            float v = oldImp ? ((float (*)(id, SEL))oldImp)(self, sel) : 0.0f;
+            DYYYReportEngineSpeedRead(self, sel, (double)v);
+            return v;
+        });
+    }
+    MSHookMessageEx(cls, sel, newImp, &oldImp);
+    *outOrig = oldImp;
+    return newImp;
 }
 
 // 引擎上报速率变化回调（player:didChangePlaybackRate: / awePlayer:didChangePlaybackRate:）
@@ -998,9 +1004,6 @@ static double dyyyEngineGetSpeedThunkD(id self, SEL _cmd) {
 // 被证实真正驱动内核速率的入口（钳它之后 getter 立刻读到 1.5）；engine 包装层的
 // setPlaybackSpeed: 在 37.5 是死方法（钳后 getter 仍读 1.0）。回调的 player 参数就是
 // 播放器对象本身，直接对它重焊，不需要全局引用。
-static DYYYEngineSpeedHookEntry dyyyEngineRateChangedHooks[4];
-static int dyyyEngineRateChangedHookCount = 0;
-
 // 对 target 按 setPlayerPlaybackSpeed: > setPlaybackSpeed: > setPlaybackRate: 优先级
 // 施加速率，按真实 encoding 分派 float/double
 static void DYYYApplySpeedToObject(id target, double speed) {
@@ -1055,20 +1058,27 @@ static void DYYYHandleRateChangedReport(id self, id player, double rate, NSStrin
     }
 }
 
-static void dyyyEngineRateChangedThunkF(id self, SEL _cmd, id player, float rate) {
-    IMP orig = DYYYEngineHookOrigFor(dyyyEngineRateChangedHooks, dyyyEngineRateChangedHookCount, _cmd, NO);
-    if (orig) {
-        ((void (*)(id, SEL, id, float))orig)(self, _cmd, player, rate);
+static IMP DYYYEngineMakeRateChangedImp(Class cls, SEL sel, BOOL isFloat, IMP *outOrig) {
+    __block IMP oldImp = NULL;
+    IMP newImp;
+    if (isFloat) {
+        newImp = imp_implementationWithBlock(^(id self, id player, float rate) {
+            if (oldImp) {
+                ((void (*)(id, SEL, id, float))oldImp)(self, sel, player, rate);
+            }
+            DYYYHandleRateChangedReport(self, player, (double)rate, NSStringFromSelector(sel));
+        });
+    } else {
+        newImp = imp_implementationWithBlock(^(id self, id player, double rate) {
+            if (oldImp) {
+                ((void (*)(id, SEL, id, double))oldImp)(self, sel, player, rate);
+            }
+            DYYYHandleRateChangedReport(self, player, rate, NSStringFromSelector(sel));
+        });
     }
-    DYYYHandleRateChangedReport(self, player, (double)rate, NSStringFromSelector(_cmd));
-}
-
-static void dyyyEngineRateChangedThunkD(id self, SEL _cmd, id player, double rate) {
-    IMP orig = DYYYEngineHookOrigFor(dyyyEngineRateChangedHooks, dyyyEngineRateChangedHookCount, _cmd, YES);
-    if (orig) {
-        ((void (*)(id, SEL, id, double))orig)(self, _cmd, player, rate);
-    }
-    DYYYHandleRateChangedReport(self, player, rate, NSStringFromSelector(_cmd));
+    MSHookMessageEx(cls, sel, newImp, &oldImp);
+    *outOrig = oldImp;
+    return newImp;
 }
 
 static void DYYYProbeEngineSpeedEntry(void) {
@@ -1125,13 +1135,9 @@ static void DYYYProbeEngineSpeedEntry(void) {
                     }
                     [dyyyHookedMethods addObject:dyyyMethodKey];
                     BOOL isFloat = arg0 == 'f';
-                    DYYYEngineSpeedHookEntry entry = {s, NULL, NULL};
-                    if (isFloat) {
-                        MSHookMessageEx(dyyyCls, s, (IMP)dyyyEngineSetSpeedThunkF, &entry.origF);
-                    } else {
-                        MSHookMessageEx(dyyyCls, s, (IMP)dyyyEngineSetSpeedThunkD, &entry.origD);
-                    }
-                    dyyyEngineSpeedSetHooks[dyyyEngineSpeedSetHookCount++] = entry;
+                    IMP installed = DYYYEngineMakeSetterImp(dyyyCls, s, isFloat, NULL);
+                    (void)installed;
+                    dyyyEngineSpeedSetHookCount++;
                     DYYYSpeedDiag([NSString stringWithFormat:@"[probe] 钳 %@ %@ (%s)", NSStringFromClass(dyyyCls), name, isFloat ? "float" : "double"]);
                 }
                 // ② 速率变化回调：事件驱动兜底（参数含 f/d 才钩）
@@ -1149,13 +1155,9 @@ static void DYYYProbeEngineSpeedEntry(void) {
                         continue;
                     }
                     [dyyyHookedMethods addObject:dyyyMethodKey];
-                    DYYYEngineSpeedHookEntry entry = {s, NULL, NULL};
-                    if (isFloat) {
-                        MSHookMessageEx(dyyyCls, s, (IMP)dyyyEngineRateChangedThunkF, &entry.origF);
-                    } else {
-                        MSHookMessageEx(dyyyCls, s, (IMP)dyyyEngineRateChangedThunkD, &entry.origD);
-                    }
-                    dyyyEngineRateChangedHooks[dyyyEngineRateChangedHookCount++] = entry;
+                    IMP installed = DYYYEngineMakeRateChangedImp(dyyyCls, s, isFloat, NULL);
+                    (void)installed;
+                    dyyyEngineRateChangedHookCount++;
                     DYYYSpeedDiag([NSString stringWithFormat:@"[probe] 监变化 %@ %@", NSStringFromClass(dyyyCls), name]);
                 }
                 // ③ 速率 getter 白名单：只看真实播放速率，避免网络速率等统计量刷屏
@@ -1174,13 +1176,9 @@ static void DYYYProbeEngineSpeedEntry(void) {
                         continue;
                     }
                     [dyyyHookedMethods addObject:dyyyMethodKey];
-                    DYYYEngineSpeedHookEntry entry = {s, NULL, NULL};
-                    if (ret0 == 'f') {
-                        MSHookMessageEx(dyyyCls, s, (IMP)dyyyEngineGetSpeedThunkF, &entry.origF);
-                    } else {
-                        MSHookMessageEx(dyyyCls, s, (IMP)dyyyEngineGetSpeedThunkD, &entry.origD);
-                    }
-                    dyyyEngineSpeedGetHooks[dyyyEngineSpeedGetHookCount++] = entry;
+                    IMP installed = DYYYEngineMakeGetterImp(dyyyCls, s, ret0 == 'd', NULL);
+                    (void)installed;
+                    dyyyEngineSpeedGetHookCount++;
                     DYYYSpeedDiag([NSString stringWithFormat:@"[probe] 监 %@ %@ (%s)", NSStringFromClass(dyyyCls), name, ret0 == 'f' ? "float" : "double"]);
                 }
             }
@@ -1827,7 +1825,15 @@ static void DYYYInstallAutoCloseObservers(void) {
 %end
 
 // 只读缓存：为「后台播放定时关闭」提供播放态投票的实例，不改任何返回值。
+// 【v119】原来只在 backgroundIsPlaying getter 上缓存，若后台定时关闭到期时该 getter
+// 从未被调用，实例为 nil ⇒ 投票恒 0 ⇒ 补判两次后放弃（到点不弹关闭确认）。
+// 补上 -init 这个必达中性入口，实例一创建即被缓存；两个 hook 都只写 weak 缓存后 %orig。
 %hook AWEAwemeBackgroundPlayModule
+- (id)init {
+    self = %orig;
+    dyyyBGPlayModuleInstance = self;
+    return self;
+}
 - (BOOL)backgroundIsPlaying {
     dyyyBGPlayModuleInstance = self;
     return %orig;
@@ -4173,13 +4179,20 @@ static void DYYYProgObserve(id host, id player, double cur, double canPlay, doub
         //   尾窗起点 rem>=5.0 已完整覆盖；阈值从 3.5 收紧到 1.5 视频秒（1.5x 下约 1.0 秒真实
         //   + 0.3s 复核 ≈ 提前 1.2~1.3 秒），修正 v114/v116 提前两三秒跳的问题。
         //   若此窗口因进度回调稀疏错过，仍有「播完 loop + 0.6s 复核」兜底，不会失效。
+        // 【v119 鲁棒性】进度前进增加「速率合理性」上限（≤4 视频秒/真实秒，覆盖 1.5x/长按 3x）：
+        // v118 日志出现过 canPlay=19.52 而 cur=319.38 的缓冲/seek 异常，若下一帧 cur 发生跳变，
+        // 单凭 cur > prevCur 会把 seek 误当成"正常播到片尾"→ 误推页。跳变帧直接跳过本轮判定，
+        // 后续正常帧或「播完 loop + 0.6s 复核」仍会兜底，不漏推。
+        double dyyyProgElapsed = now - dyyyPrevSeen;
+        BOOL dyyyProgPlausible = (dyyyPrevCur > 0.0 && dyyyProgElapsed > 0.05 && dyyyProgElapsed < 1.5 &&
+                                  cur > dyyyPrevCur + 0.05 &&
+                                  (cur - dyyyPrevCur) <= dyyyProgElapsed * 4.0 + 0.5);
         if (e->tailStartAt > 0 && e->tailStartRem >= 5.0 &&
             remain <= 1.5 && remain > 0.3 &&
-            dyyyRemLastSeenAt < e->tailStartAt &&
-            dyyyPrevCur > 0.0 && cur > dyyyPrevCur + 0.05 && now - dyyyPrevSeen < 1.5) {
+            dyyyRemLastSeenAt < e->tailStartAt && dyyyProgPlausible) {
             e->handled = YES;
-            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾起rem=%.1f 至rem=%.2f 未见54321（进度在前进）→ 提前判定无倒计时，0.3s 后复核推页 0x%lx",
-                          e->tailStartRem, remain, (unsigned long)ptr]);
+            DYYYSpeedDiag([NSString stringWithFormat:@"[revnext] 进尾起rem=%.1f 至rem=%.2f 未见54321（进度在前进）→ 提前判定无倒计时，0.3s 后复核推页 0x%lx canPlay=%.2f",
+                          e->tailStartRem, remain, (unsigned long)ptr, canPlay]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 DYYYProgStuckPush(player, total, now, 0);
@@ -15891,9 +15904,11 @@ static void DYYYNoWebViewLogStack(NSString *what) {
     }
     NSArray *syms = [NSThread callStackSymbols];
     NSMutableString *buf = [NSMutableString string];
-    NSUInteger limit = MIN(syms.count, (NSUInteger)16);
+    // 【v119】只打前 3 帧并合并成一行：3 次 × 15 行 = 45 行启动日志压成 3 行，
+    // 保留足够定位信息，避免 [webview] 长期占日志最大项。
+    NSUInteger limit = MIN(syms.count, (NSUInteger)4);
     for (NSUInteger i = 1; i < limit; i++) {
-        [buf appendFormat:@"\n    #%lu %@", (unsigned long)i, syms[i]];
+        [buf appendFormat:@" | #%lu %@", (unsigned long)i, syms[i]];
     }
     DYYYSpeedDiag([NSString stringWithFormat:@"[webview] 创建栈#%d %@%@", (int)n, what, buf]);
 }
